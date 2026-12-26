@@ -889,11 +889,8 @@ mod tests {
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
         let mut writer = encoder.write_header().expect("write PNG header");
-        let row = vec![127u8; 1600 * 4];
-        for _ in 0..800 {
-            writer.write_image_data(&row).expect("write PNG row");
-        }
-        writer.finish().expect("finish PNG fixture");
+        let pixels = vec![127u8; 1600 * 800 * 4];
+        writer.write_image_data(&pixels).expect("write PNG pixels");
         let image = decode_png_streaming(&path, 400).expect("stream PNG");
         assert_eq!((image.width(), image.height()), (400, 200));
         fs::remove_file(path).expect("remove PNG fixture");
