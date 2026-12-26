@@ -610,7 +610,52 @@ fn decode_png_streaming(path: &Path, target_dimension: u32) -> anyhow::Result<Dy
     let mut reader = decoder.read_info()?;
     let width = reader.info().width;
     let height = reader.info().height;
+    let interlaced = reader.info().interlaced;
     ensure_pixel_limit(width, height)?;
+
+    // Adam7 rows are emitted in pass order. Decode the deinterlaced frame
+    // through png's frame API to preserve the final pixel layout.
+    if interlaced {
+        let buffer_size = reader.output_buffer_size()
+            .ok_or_else(|| anyhow::anyhow!("Adam7 PNG output size overflow"))?;
+        anyhow::ensure!(buffer_size <= MAX_DECODE_ALLOCATION as usize,
+            "Adam7 PNG frame exceeds the configured decoder memory budget");
+        let mut frame = vec![0u8; buffer_size];
+        let info = reader.next_frame(&mut frame)?;
+        let channels = match info.color_type {
+            ColorType::Grayscale => 1usize,
+            ColorType::Rgb => 3,
+            ColorType::GrayscaleAlpha => 2,
+            ColorType::Rgba => 4,
+            ColorType::Indexed => anyhow::bail!("Adam7 indexed PNG was not expanded"),
+        };
+        anyhow::ensure!(info.bit_depth == BitDepth::Eight,
+            "Adam7 PNG did not decode to 8-bit samples");
+        let scale = (target_dimension as f64 / width.max(height) as f64).min(1.0);
+        let out_width = ((width as f64 * scale).ceil() as u32).max(1);
+        let out_height = ((height as f64 * scale).ceil() as u32).max(1);
+        let mut output = vec![0u8; out_width as usize * out_height as usize * 4];
+        for y_out in 0..out_height {
+            let y_src = ((y_out as f64 / scale).floor() as u32).min(height - 1) as usize;
+            for x_out in 0..out_width {
+                let x_src = ((x_out as f64 / scale).floor() as u32).min(width - 1) as usize;
+                let source = (y_src * width as usize + x_src) * channels;
+                let target = (y_out as usize * out_width as usize + x_out as usize) * 4;
+                let (red, green, blue, alpha) = match info.color_type {
+                    ColorType::Grayscale => (frame[source], frame[source], frame[source], 255),
+                    ColorType::Rgb => (frame[source], frame[source + 1], frame[source + 2], 255),
+                    ColorType::GrayscaleAlpha => (frame[source], frame[source], frame[source], frame[source + 1]),
+                    ColorType::Rgba => (frame[source], frame[source + 1], frame[source + 2], frame[source + 3]),
+                    ColorType::Indexed => unreachable!("indexed Adam7 output rejected above"),
+                };
+                output[target..target + 4].copy_from_slice(&[red, green, blue, alpha]);
+            }
+        }
+        let image = image::RgbaImage::from_raw(out_width, out_height, output)
+            .ok_or_else(|| anyhow::anyhow!("Invalid Adam7 PNG output buffer"))?;
+        return Ok(DynamicImage::ImageRgba8(image));
+    }
+
     let (color_type, bit_depth) = reader.output_color_type();
     anyhow::ensure!(bit_depth == BitDepth::Eight && color_type != ColorType::Indexed,
         "PNG decoder did not expand the source color format"); 
