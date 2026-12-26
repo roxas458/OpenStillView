@@ -782,45 +782,92 @@ fn run_benchmark(folder: &Path) -> anyhow::Result<()> {
 
     let mut system = System::new();
     let pid = Pid::from_u32(std::process::id());
-    let mut csv = String::from("file,width,height,decode_ms,process_ram_mib,process_cpu_percent,status\n");
+    let mut csv = String::from("file,mode,width,height,decode_ms,process_ram_mib,process_cpu_percent,status\\n");
     let mut total_ms = 0u128;
     let mut successful = 0usize;
     let mut failed = 0usize;
     let mut peak_ram = 0u64;
 
     for path in &images {
-        let started = Instant::now();
-        let result = load_image_frames(path, 0);
-        let elapsed = started.elapsed().as_millis();
-        total_ms = total_ms.saturating_add(elapsed);
-        system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
-        let (ram, cpu) = system.process(pid)
-            .map(|process| (process.memory(), process.cpu_usage()))
-            .unwrap_or((0, 0.0));
-        peak_ram = peak_ram.max(ram);
+        if is_png(path) {
+            let started = Instant::now();
+            let baseline = ImageReader::open(path)?.with_guessed_format()?.limits(decoder_limits()).decode();
+            let baseline_ms = started.elapsed().as_millis();
+            system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+            let (baseline_ram, baseline_cpu) = system.process(pid)
+                .map(|process| (process.memory(), process.cpu_usage()))
+                .unwrap_or((0, 0.0));
+            peak_ram = peak_ram.max(baseline_ram);
+            match baseline {
+                Ok(image) => {
+                    successful += 1;
+                    let _ = writeln!(&mut csv, "{},full-frame,{},{},{},{:.2},{:.1},ok",
+                        csv_escape(&path.to_string_lossy()), image.width(), image.height(),
+                        baseline_ms, baseline_ram as f64 / 1_048_576.0, baseline_cpu);
+                    drop(image);
+                }
+                Err(error) => {
+                    failed += 1;
+                    let _ = writeln!(&mut csv, "{},full-frame,0,0,{},{:.2},{:.1},{}",
+                        csv_escape(&path.to_string_lossy()), baseline_ms,
+                        baseline_ram as f64 / 1_048_576.0, baseline_cpu, csv_escape(&format!("{error:#}")));
+                }
+            }
 
-        match result {
-            Ok((frames, size, _)) if !frames.is_empty() => {
-                successful += 1;
-                let _ = writeln!(
-                    &mut csv,
-                    "{},{},{},{},{:.2},{:.1},ok",
-                    csv_escape(&path.to_string_lossy()),
-                    size[0], size[1], elapsed,
-                    ram as f64 / 1_048_576.0, cpu
-                );
+            let started = Instant::now();
+            let streamed = decode_png_streaming(path, MAX_DISPLAY_DIMENSION);
+            let streamed_ms = started.elapsed().as_millis();
+            system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+            let (stream_ram, stream_cpu) = system.process(pid)
+                .map(|process| (process.memory(), process.cpu_usage()))
+                .unwrap_or((0, 0.0));
+            peak_ram = peak_ram.max(stream_ram);
+            total_ms = total_ms.saturating_add(streamed_ms);
+            match streamed {
+                Ok(image) => {
+                    successful += 1;
+                    let _ = writeln!(&mut csv, "{},streamed-downsampled,{},{},{},{:.2},{:.1},ok",
+                        csv_escape(&path.to_string_lossy()), image.width(), image.height(),
+                        streamed_ms, stream_ram as f64 / 1_048_576.0, stream_cpu);
+                    drop(image);
+                }
+                Err(error) => {
+                    failed += 1;
+                    let _ = writeln!(&mut csv, "{},streamed-downsampled,0,0,{},{:.2},{:.1},{}",
+                        csv_escape(&path.to_string_lossy()), streamed_ms,
+                        stream_ram as f64 / 1_048_576.0, stream_cpu, csv_escape(&format!("{error:#}")));
+                }
             }
-            Ok(_) => {
-                failed += 1;
-                let _ = writeln!(&mut csv, "{},0,0,{},{:.2},{:.1},empty",
-                    csv_escape(&path.to_string_lossy()), elapsed,
-                    ram as f64 / 1_048_576.0, cpu);
-            }
-            Err(error) => {
-                failed += 1;
-                let _ = writeln!(&mut csv, "{},0,0,{},{:.2},{:.1},{}",
-                    csv_escape(&path.to_string_lossy()), elapsed,
-                    ram as f64 / 1_048_576.0, cpu, csv_escape(&format!("{error:#}")));
+        } else {
+            let started = Instant::now();
+            let result = load_image_frames(path, 0);
+            let elapsed = started.elapsed().as_millis();
+            total_ms = total_ms.saturating_add(elapsed);
+            system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+            let (ram, cpu) = system.process(pid)
+                .map(|process| (process.memory(), process.cpu_usage()))
+                .unwrap_or((0, 0.0));
+            peak_ram = peak_ram.max(ram);
+            match result {
+                Ok((frames, size, _)) if !frames.is_empty() => {
+                    successful += 1;
+                    let _ = writeln!(&mut csv, "{},viewer-pipeline,{},{},{},{:.2},{:.1},ok",
+                        csv_escape(&path.to_string_lossy()), size[0], size[1], elapsed,
+                        ram as f64 / 1_048_576.0, cpu);
+                    drop(frames);
+                }
+                Ok(_) => {
+                    failed += 1;
+                    let _ = writeln!(&mut csv, "{},viewer-pipeline,0,0,{},{:.2},{:.1},empty",
+                        csv_escape(&path.to_string_lossy()), elapsed,
+                        ram as f64 / 1_048_576.0, cpu);
+                }
+                Err(error) => {
+                    failed += 1;
+                    let _ = writeln!(&mut csv, "{},viewer-pipeline,0,0,{},{:.2},{:.1},{}",
+                        csv_escape(&path.to_string_lossy()), elapsed,
+                        ram as f64 / 1_048_576.0, cpu, csv_escape(&format!("{error:#}")));
+                }
             }
         }
     }
@@ -829,9 +876,10 @@ fn run_benchmark(folder: &Path) -> anyhow::Result<()> {
     fs::write(&report, csv)?;
     let average = if successful + failed > 0 { total_ms as f64 / (successful + failed) as f64 } else { 0.0 };
     println!("OpenStillView benchmark");
-    println!("Files: {} | decoded: {} | failed: {}", images.len(), successful, failed);
-    println!("Average decode time: {:.1} ms", average);
+    println!("Rows: {} | successful: {} | failed: {}", successful + failed, successful, failed);
+    println!("Average measured optimized decode time: {:.1} ms", average);
     println!("Peak sampled process RAM: {:.1} MiB", peak_ram as f64 / 1_048_576.0);
+    println!("For PNG, CSV includes full-frame baseline and streamed-downsampled rows.");
     println!("CSV report: {}", report.display());
     Ok(())
 }
