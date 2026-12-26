@@ -20,6 +20,7 @@ const MIN_ZOOM: f32 = 0.1;
 const MAX_GIF_FRAMES: usize = 40;
 const MAX_GIF_TOTAL_PIXELS: usize = 16_000_000;
 const THUMBNAIL_CACHE_LIMIT: usize = 128;
+const IMAGE_CACHE_LIMIT_BYTES: usize = 96 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -39,8 +40,14 @@ enum Work {
     Thumbnail { path: PathBuf },
 }
 enum WorkResult {
-    Opened { id: u64, path: PathBuf, images: Vec<PathBuf>, result: anyhow::Result<(Vec<egui::ColorImage>, [usize; 2])> },
+    Opened { id: u64, path: PathBuf, images: Vec<PathBuf>, animated: bool, result: anyhow::Result<(Vec<egui::ColorImage>, [usize; 2])> },
     Thumbnail { path: PathBuf, result: anyhow::Result<egui::ColorImage> },
+}
+
+struct CachedImage {
+    texture: egui::TextureHandle,
+    size: [usize; 2],
+    bytes: usize,
 }
 
 struct GalleryItem {
@@ -69,6 +76,9 @@ struct OpenStillView {
     active_request: u64,
     thumbnail_cache: HashMap<PathBuf, egui::TextureHandle>,
     thumbnail_lru: VecDeque<PathBuf>,
+    image_cache: HashMap<(PathBuf, u16), CachedImage>,
+    image_lru: VecDeque<(PathBuf, u16)>,
+    image_cache_bytes: usize,
 }
 
 impl OpenStillView {
@@ -83,6 +93,7 @@ impl OpenStillView {
             settings, gif_frames: Vec::new(), gif_index: 0, last_gif_tick: Instant::now(),
             worker_tx, worker_rx, next_request: 1, active_request: 0,
             thumbnail_cache: HashMap::new(), thumbnail_lru: VecDeque::new(),
+            image_cache: HashMap::new(), image_lru: VecDeque::new(), image_cache_bytes: 0,
         }
     }
 
@@ -103,6 +114,19 @@ impl OpenStillView {
     }
 
     fn open_image(&mut self, path: PathBuf) {
+        let cache_key = (path.clone(), self.rotation);
+        if let Some(cached) = self.image_cache.get(&cache_key) {
+            self.texture = Some(cached.texture.clone());
+            self.image_size = Some(cached.size);
+            self.current_path = Some(path.clone());
+            self.gif_frames.clear();
+            self.gif_index = 0;
+            self.zoom = 1.0;
+            self.status = path.display().to_string();
+            self.image_lru.retain(|key| key != &cache_key);
+            self.image_lru.push_back(cache_key);
+            return;
+        }
         let id = self.next_request;
         self.next_request = self.next_request.wrapping_add(1).max(1);
         self.active_request = id;
@@ -141,10 +165,31 @@ impl OpenStillView {
     fn receive_worker_results(&mut self, ctx: &egui::Context) {
         while let Ok(message) = self.worker_rx.try_recv() {
             match message {
-                WorkResult::Opened { id, path, images, result } if id == self.active_request => match result {
+                WorkResult::Opened { id, path, images, animated, result } if id == self.active_request => match result {
                     Ok((frames, size)) if !frames.is_empty() => {
-                        self.texture = Some(ctx.load_texture("main-image", frames[0].clone(), egui::TextureOptions::LINEAR));
+                        let texture = ctx.load_texture("main-image", frames[0].clone(), egui::TextureOptions::LINEAR);
+                        self.texture = Some(texture.clone());
                         self.image_size = Some(size);
+                        if !animated {
+                            let bytes = size[0].saturating_mul(size[1]).saturating_mul(4);
+                            if bytes <= IMAGE_CACHE_LIMIT_BYTES {
+                                let key = (path.clone(), self.rotation);
+                                if let Some(previous) = self.image_cache.remove(&key) {
+                                    self.image_cache_bytes = self.image_cache_bytes.saturating_sub(previous.bytes);
+                                }
+                                self.image_lru.retain(|entry| entry != &key);
+                                self.image_cache.insert(key.clone(), CachedImage { texture, size, bytes });
+                                self.image_lru.push_back(key);
+                                self.image_cache_bytes = self.image_cache_bytes.saturating_add(bytes);
+                                while self.image_cache_bytes > IMAGE_CACHE_LIMIT_BYTES {
+                                    if let Some(oldest) = self.image_lru.pop_front() {
+                                        if let Some(removed) = self.image_cache.remove(&oldest) {
+                                            self.image_cache_bytes = self.image_cache_bytes.saturating_sub(removed.bytes);
+                                        }
+                                    } else { break; }
+                                }
+                            }
+                        }
                         self.gif_frames = frames;
                         self.gif_index = 0;
                         self.last_gif_tick = Instant::now();
@@ -326,7 +371,7 @@ fn start_worker(ctx: egui::Context) -> (Sender<Work>, Receiver<WorkResult>) {
                 Work::Open { id, path, rotation } => {
                     let images = find_images(path.parent().unwrap_or(Path::new(".")));
                     let result = load_image_frames(&path, rotation);
-                    WorkResult::Opened { id, path, images, result }
+                    WorkResult::Opened { id, path, images, animated, result }
                 }
                 Work::Thumbnail { path } => {
                     let result = load_thumbnail(&path);
