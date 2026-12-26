@@ -45,7 +45,6 @@ enum WorkResult {
 
 struct GalleryItem {
     path: PathBuf,
-    thumbnail: Option<egui::TextureHandle>,
     requested: bool,
 }
 
@@ -151,10 +150,7 @@ impl OpenStillView {
                         self.last_gif_tick = Instant::now();
                         self.current_path = Some(path.clone());
                         self.zoom = 1.0;
-                        self.folder_images = images.into_iter().map(|path| {
-                            let thumbnail = self.thumbnail_cache.get(&path).cloned();
-                            GalleryItem { path, thumbnail, requested: false }
-                        }).collect();
+                        self.folder_images = images.into_iter().map(|path| GalleryItem { path, requested: false }).collect();
                         self.status = path.display().to_string();
                     }
                     Ok(_) => self.status = "Image contains no displayable frames".into(),
@@ -163,6 +159,7 @@ impl OpenStillView {
                 WorkResult::Opened { .. } => {}
                 WorkResult::Thumbnail { path, result } => {
                     if let Some(item) = self.folder_images.iter_mut().find(|item| item.path == path) {
+                        item.requested = true;
                         if let Ok(image) = result {
                             let texture = ctx.load_texture(
                                 format!("thumbnail-{}", path.file_name().unwrap_or_default().to_string_lossy()),
@@ -187,7 +184,7 @@ impl OpenStillView {
     fn request_visible_thumbnails(&mut self, visible: &[usize]) {
         for &index in visible.iter().take(3) {
             if let Some(item) = self.folder_images.get_mut(index) {
-                if item.thumbnail.is_none() && !item.requested {
+                if !self.thumbnail_cache.contains_key(&item.path) && !item.requested {
                     item.requested = true;
                     let _ = self.worker_tx.send(Work::Thumbnail { path: item.path.clone() });
                 }
@@ -263,7 +260,7 @@ impl eframe::App for OpenStillView {
         if self.show_sidebar && !self.folder_images.is_empty() {
             let mut visible = Vec::new();
             let rows: Vec<(usize, PathBuf, Option<egui::TextureHandle>)> = self.folder_images.iter().enumerate()
-                .map(|(i,item)| (i,item.path.clone(),item.thumbnail.clone())).collect();
+                .map(|(i,item)| (i,item.path.clone(),self.thumbnail_cache.get(&item.path).cloned())).collect();
             let current = self.current_path.clone();
             egui::SidePanel::left("thumbnail_sidebar").resizable(true).default_width(160.0)
                 .width_range(112.0..=260.0).show(ctx, |ui| {
