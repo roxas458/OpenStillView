@@ -2,13 +2,20 @@
 
 A lightweight, fast, and open-source image viewer for Windows, written in Rust.
 
+## Decoder optimization and stability
+
+- Decoder allocation limits are applied before decoding static images and GIF frames.
+- JPEG and PNG decoding uses the shared bounded `ImageReader` path; the current `image` crate backend still decodes full-resolution source pixels before display downsampling, so this is not yet hardware- or codec-level scaled decoding.
+- Thumbnails remain lazy and are requested only for a small visible batch.
+
 ## Performance and memory safeguards
 
 - Image decoding and folder enumeration run on a single background worker, keeping UI work separate and limiting concurrent decode pressure.
 - Newer open requests invalidate queued older open requests. An already-running codec call cannot be interrupted safely; its result is discarded if it becomes stale.
 - The next static image is decoded in advance after the folder listing is available.
 - Static images larger than 4096 pixels on their longest edge are downsampled for display.
-- Source images above 40 million pixels are rejected before full decode to avoid excessive decoder allocations.
+- Source images above 40 million pixels are rejected before full decode.
+- Static image and GIF decoders receive explicit dimension and 192 MiB allocation limits to reduce decompression-bomb and runaway-allocation risk.
 - Recently opened static image textures use a 96 MiB estimated allocation budget.
 - The next static image in the current folder is prefetched into the same bounded cache; stale prefetch results are discarded.
 - Thumbnail textures use an LRU cache capped at 128 entries and are decoded on demand.
@@ -41,7 +48,7 @@ The process RAM and CPU figures are live process metrics; texture-cache accounti
 
 ## Performance tests
 
-Unit tests include image pixel-budget checks, large-image downscaling checks, and a 1,500-file folder-enumeration stress fixture. They are added to the source but have not yet been executed.
+Unit tests include decoder allocation-limit checks, image pixel-budget checks, large-image downscaling checks, and a 10,000-file folder-enumeration stress fixture. They are added to the source but have not yet been executed.
 
 ## Manual Windows development
 
