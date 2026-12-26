@@ -42,12 +42,14 @@ enum Work {
     Open { id: u64, path: PathBuf, rotation: u16 },
     Thumbnail { path: PathBuf },
     ScanFolder { id: u64, path: PathBuf },
+    ScanDirectory { id: u64, folder: PathBuf },
     Prefetch { path: PathBuf, rotation: u16 },
 }
 enum WorkResult {
     Opened { id: u64, path: PathBuf, animated: bool, result: anyhow::Result<(Vec<egui::ColorImage>, [usize; 2], Vec<Duration>)> },
     Thumbnail { path: PathBuf, result: anyhow::Result<egui::ColorImage> },
     FolderScanned { id: u64, path: PathBuf, images: Vec<PathBuf> },
+    DirectoryScanned { id: u64, folder: PathBuf, images: Vec<PathBuf> },
     Prefetched { path: PathBuf, rotation: u16, result: anyhow::Result<(egui::ColorImage, [usize; 2])> },
 }
 
@@ -117,9 +119,12 @@ impl OpenStillView {
         let mut dialog = rfd::FileDialog::new();
         if let Some(folder) = self.settings.last_folder.as_ref() { dialog = dialog.set_directory(folder); }
         if let Some(folder) = dialog.pick_folder() {
-            let images = find_images(&folder);
-            if let Some(path) = images.first() { self.open_image(path.clone()); }
-            else { self.status = "No supported images found in this folder".into(); }
+            self.status = format!("Scanning {}…", folder.display());
+            let id = self.next_request;
+            self.next_request = self.next_request.wrapping_add(1).max(1);
+            self.active_request = id;
+            self.request_epoch.store(id, Ordering::Relaxed);
+            let _ = self.worker_tx.send(Work::ScanDirectory { id, folder });
         }
     }
 
@@ -187,7 +192,8 @@ impl OpenStillView {
                         self.texture = Some(texture.clone());
                         self.image_size = Some(size);
                         if !animated {
-                            let bytes = size[0].saturating_mul(size[1]).saturating_mul(4);
+                            let texture_size = texture.size();
+                            let bytes = texture_size[0].saturating_mul(texture_size[1]).saturating_mul(4);
                             if bytes <= IMAGE_CACHE_LIMIT_BYTES {
                                 let key = (path.clone(), self.rotation);
                                 if let Some(previous) = self.image_cache.remove(&key) {
@@ -224,6 +230,15 @@ impl OpenStillView {
                     self.request_prefetch();
                 }
                 WorkResult::FolderScanned { .. } => {}
+                WorkResult::DirectoryScanned { id, folder: _, images } if id == self.active_request => {
+                    if let Some(first) = images.first() {
+                        self.open_image(first.clone());
+                    } else {
+                        self.folder_images.clear();
+                        self.status = "No supported images found in this folder".into();
+                    }
+                }
+                WorkResult::DirectoryScanned { .. } => {}
                 WorkResult::Prefetched { path, rotation, result } => {
                     let key = (path.clone(), rotation);
                     if !self.image_cache.contains_key(&key) {
@@ -457,6 +472,11 @@ fn start_worker(ctx: egui::Context, epoch: Arc<AtomicU64>) -> (Sender<Work>, Rec
                     if result_tx.send(WorkResult::FolderScanned { id, path, images }).is_err() { break; }
                     ctx.request_repaint();
                 }
+                Work::ScanDirectory { id, folder } => {
+                    let images = find_images(&folder);
+                    if result_tx.send(WorkResult::DirectoryScanned { id, folder, images }).is_err() { break; }
+                    ctx.request_repaint();
+                }
             }
         }
     }).expect("failed to start image worker");
@@ -473,7 +493,7 @@ fn load_thumbnail(path: &Path) -> anyhow::Result<egui::ColorImage> {
     Ok(egui::ColorImage::from_rgba_unmultiplied(size, thumb.as_raw()))
 }
 
-fn load_image_frames(path: &Path, rotation: u16) -> anyhow::Result<(Vec<egui::ColorImage>, [usize; 2])> {
+fn load_image_frames(path: &Path, rotation: u16) -> anyhow::Result<(Vec<egui::ColorImage>, [usize; 2], Vec<Duration>)> {
     let is_gif = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("gif"));
     if !is_gif {
         let reader = ImageReader::open(path)?.with_guessed_format()?;
