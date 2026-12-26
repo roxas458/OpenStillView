@@ -1017,6 +1017,72 @@ mod tests {
         assert!(ensure_pixel_limit(10_000, 10_000).is_err());
     }
 
+
+    #[test]
+    fn png_palette_and_transparency_expand_to_rgba() {
+        let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("openstillview-palette-{id}.png"));
+        let file = fs::File::create(&path).expect("create palette PNG");
+        let mut encoder = png::Encoder::new(file, 2, 1);
+        encoder.set_color(ColorType::Indexed);
+        encoder.set_depth(BitDepth::Eight);
+        encoder.set_palette(vec![255, 0, 0, 0, 255, 0]);
+        encoder.set_trns(vec![0, 255]);
+        let mut writer = encoder.write_header().expect("write palette header");
+        writer.write_image_data(&[0, 1]).expect("write palette indices");
+        drop(writer);
+        let image = decode_png_streaming(&path, 16).expect("decode palette PNG").to_rgba8();
+        assert_eq!(image.get_pixel(0, 0).0, [255, 0, 0, 0]);
+        assert_eq!(image.get_pixel(1, 0).0, [0, 255, 0, 255]);
+        fs::remove_file(path).expect("remove palette PNG");
+    }
+
+    #[test]
+    fn png_grayscale_alpha_preserves_transparency() {
+        let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("openstillview-gray-alpha-{id}.png"));
+        let file = fs::File::create(&path).expect("create grayscale-alpha PNG");
+        let mut encoder = png::Encoder::new(file, 2, 1);
+        encoder.set_color(ColorType::GrayscaleAlpha);
+        encoder.set_depth(BitDepth::Eight);
+        let mut writer = encoder.write_header().expect("write grayscale-alpha header");
+        writer.write_image_data(&[40, 0, 180, 128]).expect("write grayscale-alpha pixels");
+        drop(writer);
+        let image = decode_png_streaming(&path, 16).expect("decode grayscale-alpha PNG").to_rgba8();
+        assert_eq!(image.get_pixel(0, 0).0, [40, 40, 40, 0]);
+        assert_eq!(image.get_pixel(1, 0).0, [180, 180, 180, 128]);
+        fs::remove_file(path).expect("remove grayscale-alpha PNG");
+    }
+
+    #[test]
+    fn png_sixteen_bit_samples_are_normalized_to_eight_bit() {
+        let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("openstillview-gray16-{id}.png"));
+        let file = fs::File::create(&path).expect("create 16-bit PNG");
+        let mut encoder = png::Encoder::new(file, 2, 1);
+        encoder.set_color(ColorType::Grayscale);
+        encoder.set_depth(BitDepth::Sixteen);
+        let mut writer = encoder.write_header().expect("write 16-bit header");
+        writer.write_image_data(&[0x12, 0x34, 0xab, 0xcd]).expect("write 16-bit pixels");
+        drop(writer);
+        let image = decode_png_streaming(&path, 16).expect("decode 16-bit PNG").to_rgba8();
+        let first = image.get_pixel(0, 0).0;
+        let second = image.get_pixel(1, 0).0;
+        assert_eq!(first[0], first[1]);
+        assert_eq!(first[1], first[2]);
+        assert_eq!(first[3], 255);
+        assert_eq!(second[0], second[1]);
+        assert_eq!(second[1], second[2]);
+        assert_eq!(second[3], 255);
+        fs::remove_file(path).expect("remove 16-bit PNG");
+    }
+
+    #[test]
+    fn eight_thousand_by_four_thousand_is_within_pixel_budget_but_eight_thousand_square_is_not() {
+        assert!(ensure_pixel_limit(8000, 4000).is_ok());
+        assert!(ensure_pixel_limit(8000, 8000).is_err());
+    }
+
     #[test]
     fn scaled_jpeg_decoder_returns_bounded_display_dimensions() {
         let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
