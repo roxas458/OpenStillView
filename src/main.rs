@@ -563,9 +563,15 @@ fn load_image_frames(path: &Path, rotation: u16) -> anyhow::Result<(Vec<egui::Co
         } else {
             ImageReader::open(path)?.with_guessed_format()?.limits(decoder_limits()).decode()?
         };
-        let oriented = apply_exif_orientation(path, decoded);
+        let orientation = exif_orientation(path);
+        let oriented = apply_orientation(decoded, orientation);
+        let swaps_axes = matches!(orientation, 5..=8) ^ matches!(rotation, 90 | 270);
+        let original_size = if swaps_axes {
+            [height as usize, width as usize]
+        } else {
+            [width as usize, height as usize]
+        };
         let rotated = rotate_image(oriented, rotation);
-        let original_size = [rotated.width() as usize, rotated.height() as usize];
         let display = downsample_for_display(rotated);
         let rgba = display.to_rgba8();
         let size = [rgba.width() as usize, rgba.height() as usize];
@@ -790,12 +796,15 @@ fn downsample_for_display(image: DynamicImage) -> DynamicImage {
     image.resize_exact(target_width, target_height, image::imageops::FilterType::Triangle)
 }
 
-fn apply_exif_orientation(path: &Path, image: DynamicImage) -> DynamicImage {
-    let Ok(file) = fs::File::open(path) else { return image; };
+fn exif_orientation(path: &Path) -> u32 {
+    let Ok(file) = fs::File::open(path) else { return 1; };
     let mut reader = BufReader::new(file);
-    let Ok(metadata) = exif::Reader::new().read_from_container(&mut reader) else { return image; };
-    let orientation = metadata.get_field(Tag::Orientation, In::PRIMARY)
-        .and_then(|field| field.value.get_uint(0)).unwrap_or(1);
+    let Ok(metadata) = exif::Reader::new().read_from_container(&mut reader) else { return 1; };
+    metadata.get_field(Tag::Orientation, In::PRIMARY)
+        .and_then(|field| field.value.get_uint(0)).unwrap_or(1)
+}
+
+fn apply_orientation(image: DynamicImage, orientation: u32) -> DynamicImage {
     match orientation {
         2 => image.fliph(),
         3 => image.rotate180(),
