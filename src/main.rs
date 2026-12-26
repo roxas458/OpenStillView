@@ -43,14 +43,14 @@ enum Work {
     Thumbnail { path: PathBuf },
     ScanFolder { id: u64, path: PathBuf },
     ScanDirectory { id: u64, folder: PathBuf },
-    Prefetch { path: PathBuf, rotation: u16 },
+    Prefetch { request_id: u64, path: PathBuf, rotation: u16 },
 }
 enum WorkResult {
     Opened { id: u64, path: PathBuf, animated: bool, result: anyhow::Result<(Vec<egui::ColorImage>, [usize; 2], Vec<Duration>)> },
     Thumbnail { path: PathBuf, result: anyhow::Result<egui::ColorImage> },
     FolderScanned { id: u64, path: PathBuf, images: Vec<PathBuf> },
     DirectoryScanned { id: u64, folder: PathBuf, images: Vec<PathBuf> },
-    Prefetched { path: PathBuf, rotation: u16, result: anyhow::Result<(egui::ColorImage, [usize; 2])> },
+    Prefetched { request_id: u64, path: PathBuf, rotation: u16, result: anyhow::Result<(egui::ColorImage, [usize; 2])> },
 }
 
 struct CachedImage {
@@ -240,7 +240,7 @@ impl OpenStillView {
                     }
                 }
                 WorkResult::DirectoryScanned { .. } => {}
-                WorkResult::Prefetched { path, rotation, result } => {
+                WorkResult::Prefetched { request_id, path, rotation, result } if request_id == self.active_request => {
                     let key = (path.clone(), rotation);
                     if !self.image_cache.contains_key(&key) {
                         if let Ok((image, size)) = result {
@@ -262,6 +262,7 @@ impl OpenStillView {
                         }
                     }
                 }
+                WorkResult::Prefetched { .. } => {}
                 WorkResult::Thumbnail { path, result } => {
                     if let Some(item) = self.folder_images.iter_mut().find(|item| item.path == path) {
                         item.requested = true;
@@ -292,7 +293,7 @@ impl OpenStillView {
         let path = next.path.clone();
         let key = (path.clone(), self.rotation);
         if path != *current && !self.image_cache.contains_key(&key) {
-            let _ = self.worker_tx.send(Work::Prefetch { path, rotation: self.rotation });
+            let _ = self.worker_tx.send(Work::Prefetch { request_id: self.active_request, path, rotation: self.rotation });
         }
     }
 
@@ -463,12 +464,13 @@ fn start_worker(ctx: egui::Context, epoch: Arc<AtomicU64>) -> (Sender<Work>, Rec
                     if result_tx.send(WorkResult::Thumbnail { path, result }).is_err() { break; }
                     ctx.request_repaint();
                 }
-                Work::Prefetch { path, rotation } => {
+                Work::Prefetch { request_id, path, rotation } => {
+                    if request_id != epoch.load(Ordering::Relaxed) { continue; }
                     if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("gif")) { continue; }
                     let result = load_image_frames(&path, rotation).map(|(mut frames, size, _delays)| {
                         (frames.remove(0), size)
                     });
-                    if result_tx.send(WorkResult::Prefetched { path, rotation, result }).is_err() { break; }
+                    if result_tx.send(WorkResult::Prefetched { request_id, path, rotation, result }).is_err() { break; }
                     ctx.request_repaint();
                 }
                 Work::ScanFolder { id, path } => {
