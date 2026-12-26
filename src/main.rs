@@ -34,13 +34,14 @@ const MAX_DECODE_ALLOCATION: u64 = 192 * 1024 * 1024;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
+    russian: bool,
     dark_mode: bool,
     show_sidebar: bool,
     last_folder: Option<PathBuf>,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { dark_mode: true, show_sidebar: true, last_folder: None }
+        Self { russian: false, dark_mode: true, show_sidebar: true, last_folder: None }
     }
 }
 
@@ -213,7 +214,7 @@ impl OpenStillView {
     }
 
     fn save_settings(&self) {
-        let settings = Settings { dark_mode: self.dark_mode, show_sidebar: self.show_sidebar, last_folder: self.settings.last_folder.clone() };
+        let settings = Settings { russian: self.settings.russian, dark_mode: self.dark_mode, show_sidebar: self.show_sidebar, last_folder: self.settings.last_folder.clone() };
         if let Some(path) = settings_path() {
             if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
             if let Ok(bytes) = serde_json::to_vec_pretty(&settings) { let _ = fs::write(path, bytes); }
@@ -371,6 +372,8 @@ impl OpenStillView {
 
 impl eframe::App for OpenStillView {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let ru = self.settings.russian;
+        let tr = |en: &'static str, ru_text: &'static str| if ru { ru_text } else { en };
         self.receive_worker_results(ctx);
         self.runtime_metrics.refresh();
         ctx.request_repaint_after(Duration::from_secs(2));
@@ -386,38 +389,39 @@ impl eframe::App for OpenStillView {
         if ctx.input(|i| i.key_pressed(egui::Key::R)) { self.rotate(true); }
 
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.heading("OpenStillView");
+                if ui.button(if ru { "EN" } else { "RU" }).clicked() { self.settings.russian = !ru; self.save_settings(); }
                 ui.separator();
-                if ui.button("Open image").clicked() { self.open_dialog(); }
-                if ui.button("Open folder").clicked() { self.open_folder_dialog(); }
+                if ui.button(tr("Open image", "Открыть")).clicked() { self.open_dialog(); }
+                if ui.button(tr("Open folder", "Папка")).clicked() { self.open_folder_dialog(); }
                 ui.separator();
                 if ui.button("◀").clicked() { self.move_image(-1); }
                 if ui.button("▶").clicked() { self.move_image(1); }
-                if ui.button("Rotate left").clicked() { self.rotate(false); }
-                if ui.button("Rotate right").clicked() { self.rotate(true); }
+                if ui.button(tr("Rotate left", "Влево")).clicked() { self.rotate(false); }
+                if ui.button(tr("Rotate right", "Вправо")).clicked() { self.rotate(true); }
                 ui.separator();
                 if ui.button("−").clicked() { self.zoom = (self.zoom / 1.15).max(MIN_ZOOM); }
                 ui.label(format!("{:.0}%", self.zoom * 100.0));
                 if ui.button("+").clicked() { self.zoom = (self.zoom * 1.15).min(MAX_ZOOM); }
-                if ui.button("Fit").clicked() { self.zoom = 1.0; }
-                if ui.button(if self.fullscreen { "Exit full screen" } else { "Full screen" }).clicked() { self.toggle_fullscreen(ctx); }
+                if ui.button(tr("Fit", "Вписать")).clicked() { self.zoom = 1.0; }
+                if ui.button(if self.fullscreen { tr("Exit full screen", "Выйти из полного экрана") } else { tr("Full screen", "Полный экран") }).clicked() { self.toggle_fullscreen(ctx); }
             });
         });
 
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if let Some([w, h]) = self.image_size { ui.label(format!("{w} × {h}")); ui.separator(); }
-                ui.label(&self.status);
+                ui.label(match self.status.as_str() { "Open an image or drop a file here" => tr("Open an image or drop a file here", "Откройте или перетащите изображение"), "No supported images found in this folder" => tr("No supported images found in this folder", "В папке нет поддерживаемых изображений"), _ => &self.status });
                 ui.separator();
                 ui.label(format!("Cache {:.1} MiB · RAM {:.0} MiB · CPU {:.1}%", self.image_cache_bytes as f32 / 1_048_576.0, self.runtime_metrics.memory_bytes as f64 / 1_048_576.0, self.runtime_metrics.cpu_percent));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(if self.dark_mode { "Light" } else { "Dark" }).clicked() {
+                    if ui.button(if self.dark_mode { tr("Light", "Светлая") } else { tr("Dark", "Тёмная") }).clicked() {
                         self.dark_mode = !self.dark_mode;
                         ctx.set_visuals(if self.dark_mode { egui::Visuals::dark() } else { egui::Visuals::light() });
                         self.save_settings();
                     }
-                    if ui.button(if self.show_sidebar { "Hide thumbnails" } else { "Show thumbnails" }).clicked() {
+                    if ui.button(if self.show_sidebar { tr("Hide thumbnails", "Скрыть миниатюры") } else { tr("Show thumbnails", "Показать миниатюры") }).clicked() {
                         self.show_sidebar = !self.show_sidebar;
                         self.save_settings();
                     }
@@ -432,8 +436,8 @@ impl eframe::App for OpenStillView {
             let current = self.current_path.clone();
             egui::SidePanel::left("thumbnail_sidebar").resizable(true).default_width(160.0)
                 .width_range(112.0..=260.0).show(ctx, |ui| {
-                    ui.heading("This folder");
-                    ui.label(format!("{} images", row_count));
+                    ui.heading(tr("This folder", "Эта папка"));
+                    ui.label(format!("{}: {}", tr("Images", "Изображений"), row_count));
                     ui.separator();
                     egui::ScrollArea::vertical().show_rows(ui, 64.0, row_count, |ui, range| {
                         for index in range {
@@ -472,9 +476,9 @@ impl eframe::App for OpenStillView {
                 ui.centered_and_justified(|ui| {
                     ui.vertical_centered(|ui| {
                         ui.heading("OpenStillView");
-                        ui.label("A lightweight image viewer for Windows.");
-                        if ui.button("Open an image").clicked() { self.open_dialog(); }
-                        if ui.button("Browse a folder").clicked() { self.open_folder_dialog(); }
+                        ui.label(tr("A lightweight image viewer for Windows.", "Лёгкий просмотрщик изображений для Windows."));
+                        if ui.button(tr("Open an image", "Открыть изображение")).clicked() { self.open_dialog(); }
+                        if ui.button(tr("Browse a folder", "Выбрать папку")).clicked() { self.open_folder_dialog(); }
                     });
                 });
             }
@@ -979,6 +983,22 @@ fn run_benchmark(folder: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn app_icon() -> egui::IconData {
+    let mut rgba = Vec::with_capacity(64 * 64 * 4);
+    for y in 0i32..64 {
+        for x in 0i32..64 {
+            let color = if !(4..60).contains(&x) || !(4..60).contains(&y) { [0,0,0,0] }
+            else if (10..54).contains(&x) && (14..50).contains(&y) {
+                if (x-43)*(x-43)+(y-23)*(y-23) <= 25 { [248,209,111,255] }
+                else if y >= 46-(x-24).abs().min(20) || y >= 48-(x-42).abs().min(12) { [68,188,171,255] }
+                else { [30,55,78,255] }
+            } else { [45,105,159,255] };
+            rgba.extend_from_slice(&color);
+        }
+    }
+    egui::IconData { rgba, width: 64, height: 64 }
+}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).is_some_and(|arg| arg == "--benchmark") {
@@ -991,10 +1011,10 @@ fn main() -> eframe::Result<()> {
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_title("OpenStillView")
-            .with_inner_size([1180.0,780.0]).with_min_inner_size([720.0,480.0]),
+            .with_icon(app_icon()).with_inner_size([1180.0,780.0]).with_min_inner_size([720.0,480.0]),
         ..Default::default()
     };
-    eframe::run_native("OpenStillView",options,Box::new(|cc| Ok(Box::new(OpenStillView::new(cc)))))
+    eframe::run_native("OpenStillView",options,Box::new(|cc| { let mut app = OpenStillView::new(cc); if let Some(path) = std::env::args_os().nth(1).map(PathBuf::from).filter(|p| p.is_file()) { app.open_image(path); } Ok(Box::new(app)) }))
 }
 
 #[cfg(test)]
