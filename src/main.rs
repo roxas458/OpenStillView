@@ -220,7 +220,6 @@ impl OpenStillView {
                                 format!("thumbnail-{}", path.file_name().unwrap_or_default().to_string_lossy()),
                                 image, egui::TextureOptions::LINEAR
                             );
-                            item.thumbnail = Some(texture.clone());
                             self.thumbnail_cache.insert(path.clone(), texture);
                             self.thumbnail_lru.retain(|cached| cached != &path);
                             self.thumbnail_lru.push_back(path.clone());
