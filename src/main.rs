@@ -10,8 +10,9 @@ use std::{
 
 use directories::ProjectDirs;
 use eframe::egui;
-use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageReader};
+use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageReader, GrayImage, RgbImage};
 use exif::{In, Tag};
+use jpeg_decoder::PixelFormat;
 use serde::{Deserialize, Serialize};
 use sysinfo::{Pid, ProcessesToUpdate, System};
 
@@ -535,8 +536,11 @@ fn load_thumbnail(path: &Path) -> anyhow::Result<egui::ColorImage> {
     let reader = ImageReader::open(path)?.with_guessed_format()?;
     let (width, height) = reader.into_dimensions()?;
     ensure_pixel_limit(width, height)?;
-    let reader = ImageReader::open(path)?.with_guessed_format()?.limits(decoder_limits());
-    let image = reader.decode()?;
+    let image = if is_jpeg(path) {
+        decode_scaled_jpeg(path, THUMBNAIL_SIZE)?
+    } else {
+        ImageReader::open(path)?.with_guessed_format()?.limits(decoder_limits()).decode()?
+    };
     let thumb = image.thumbnail(THUMBNAIL_SIZE, THUMBNAIL_SIZE).to_rgba8();
     let size = [thumb.width() as usize, thumb.height() as usize];
     Ok(egui::ColorImage::from_rgba_unmultiplied(size, thumb.as_raw()))
@@ -548,7 +552,11 @@ fn load_image_frames(path: &Path, rotation: u16) -> anyhow::Result<(Vec<egui::Co
         let reader = ImageReader::open(path)?.with_guessed_format()?;
         let (width, height) = reader.into_dimensions()?;
         ensure_pixel_limit(width, height)?;
-        let decoded = ImageReader::open(path)?.with_guessed_format()?.limits(decoder_limits()).decode()?;
+        let decoded = if is_jpeg(path) {
+            decode_scaled_jpeg(path, MAX_DISPLAY_DIMENSION)?
+        } else {
+            ImageReader::open(path)?.with_guessed_format()?.limits(decoder_limits()).decode()?
+        };
         let oriented = apply_exif_orientation(path, decoded);
         let rotated = rotate_image(oriented, rotation);
         let original_size = [rotated.width() as usize, rotated.height() as usize];
@@ -579,6 +587,61 @@ fn load_image_frames(path: &Path, rotation: u16) -> anyhow::Result<(Vec<egui::Co
         output.push(egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()));
     }
     Ok((output, dimensions, delays))
+}
+
+fn is_jpeg(path: &Path) -> bool {
+    path.extension().and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg"))
+}
+
+fn decode_scaled_jpeg(path: &Path, target_dimension: u32) -> anyhow::Result<DynamicImage> {
+    let file = BufReader::new(fs::File::open(path)?);
+    let mut decoder = jpeg_decoder::Decoder::new(file);
+    decoder.set_max_decoding_buffer_size(MAX_DECODE_ALLOCATION as usize);
+    decoder.read_info()?;
+    let original = decoder.info().ok_or_else(|| anyhow::anyhow!("JPEG metadata is unavailable"))?;
+    ensure_pixel_limit(u32::from(original.width), u32::from(original.height))?;
+    let pixel_format = original.pixel_format;
+    let requested = target_dimension.min(u16::MAX as u32).max(1) as u16;
+    let (width, height) = if original.width > requested || original.height > requested {
+        decoder.scale(requested, requested)?
+    } else {
+        (original.width, original.height)
+    };
+    let decoded = decoder.decode()?;
+    let width_u32 = u32::from(width);
+    let height_u32 = u32::from(height);
+    let expected = usize::from(width).saturating_mul(usize::from(height))
+        .saturating_mul(pixel_format.pixel_bytes());
+    anyhow::ensure!(decoded.len() == expected, "JPEG decoder returned an unexpected pixel buffer size");
+    let image = match pixel_format {
+        PixelFormat::RGB24 => DynamicImage::ImageRgb8(
+            RgbImage::from_raw(width_u32, height_u32, decoded)
+                .ok_or_else(|| anyhow::anyhow!("Invalid RGB JPEG pixel buffer"))?
+        ),
+        PixelFormat::L8 => DynamicImage::ImageLuma8(
+            GrayImage::from_raw(width_u32, height_u32, decoded)
+                .ok_or_else(|| anyhow::anyhow!("Invalid grayscale JPEG pixel buffer"))?
+        ),
+        PixelFormat::CMYK32 => {
+            let mut rgb = Vec::with_capacity(usize::from(width) * usize::from(height) * 3);
+            for pixel in decoded.chunks_exact(4) {
+                let c = u16::from(pixel[0]);
+                let m = u16::from(pixel[1]);
+                let y = u16::from(pixel[2]);
+                let k = u16::from(pixel[3]);
+                rgb.push((255u16.saturating_sub((c + k).min(255))) as u8);
+                rgb.push((255u16.saturating_sub((m + k).min(255))) as u8);
+                rgb.push((255u16.saturating_sub((y + k).min(255))) as u8);
+            }
+            DynamicImage::ImageRgb8(
+                RgbImage::from_raw(width_u32, height_u32, rgb)
+                    .ok_or_else(|| anyhow::anyhow!("Invalid CMYK JPEG pixel buffer"))?
+            )
+        }
+        PixelFormat::L16 => anyhow::bail!("16-bit grayscale JPEG is not supported by the scaled JPEG path"),
+    };
+    Ok(image)
 }
 
 fn decoder_limits() -> image::Limits {
