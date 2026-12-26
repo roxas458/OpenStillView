@@ -14,10 +14,12 @@ A lightweight, fast, and open-source image viewer for Windows, written in Rust.
 - Thumbnail textures use an LRU cache capped at 128 entries and are decoded on demand.
 - GIF playback uses each frame's recorded delay and is bounded to 40 frames / 16 million aggregate frame pixels.
 - EXIF orientation is applied to supported metadata-bearing image formats.
-- The status bar reports decode time and estimated image texture-cache use. It is not a measurement of total process RAM, live CPU utilization, or actual GPU-driver memory.
+- The status bar reports decode time, process RAM, process CPU usage, and estimated image texture-cache use (refreshed once per second). GPU-driver memory is not currently exposed.
+- The background work queue is bounded to 24 pending tasks; UI submissions use non-blocking enqueue operations.
+- Animated GIF playback pauses while the application window is not focused.
 - No telemetry, network activity, recursive folder indexing, or background folder watcher.
 
-These limits are safeguards, not guarantees of fixed total process memory. Decoder working memory, UI allocations, GPU driver allocations, and the operating system are additional.
+The process RAM and CPU figures are live process metrics; texture-cache accounting is an estimate, not a reading of actual GPU allocation. These limits are safeguards, not guarantees of fixed total process memory. Decoder working memory, UI allocations, GPU driver allocations, and the operating system are additional.
 
 ## Features
 
@@ -36,6 +38,10 @@ These limits are safeguards, not guarantees of fixed total process memory. Decod
 | `0` | Reset zoom |
 | `R` | Rotate clockwise |
 | `F11` | Full screen |
+
+## Performance tests
+
+Unit tests include image pixel-budget checks, large-image downscaling checks, and a 1,500-file folder-enumeration stress fixture. They are added to the source but have not yet been executed.
 
 ## Manual Windows development
 
