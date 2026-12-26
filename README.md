@@ -2,17 +2,20 @@
 
 A lightweight, fast, and open-source image viewer for Windows, written in Rust.
 
+## Performance design
+
+- Image decoding runs on a dedicated background worker so the UI stays responsive.
+- Thumbnails are generated only for visible gallery rows, in small batches.
+- GIF decoding is bounded to 40 frames and 16 million aggregate frame pixels to avoid unbounded memory growth.
+- No recursive folder indexing, background scanning, telemetry, or network activity.
+- Settings are stored locally in the user's configuration directory.
+
 ## Features
 
-- Open PNG, JPEG, BMP, GIF, TIFF, and WebP images.
-- Animated GIF playback.
-- Folder navigation with a thumbnail sidebar.
-- Zoom controls and image rotation.
-- Full-screen viewing (F11).
-- Drag-and-drop image opening.
-- Light and dark themes.
-- Persistent preferences stored in the user's configuration directory.
-- Image dimensions and file path in the status bar.
+- PNG, JPEG, BMP, GIF, TIFF, and WebP.
+- Folder navigation and on-demand thumbnails.
+- Zoom, rotation, full-screen mode, and drag and drop.
+- Light and dark themes with persistent preferences.
 
 ## Keyboard shortcuts
 
@@ -20,30 +23,24 @@ A lightweight, fast, and open-source image viewer for Windows, written in Rust.
 | --- | --- |
 | `Ctrl + O` | Open image |
 | `Left / Right` | Previous / next image |
-| `+` / `-` | Zoom in / out |
+| `+` / `-` | Zoom |
 | `0` | Reset zoom |
 | `R` | Rotate clockwise |
-| `F11` | Toggle full screen |
+| `F11` | Full screen |
 
-## Build manually on Windows
-
-Requirements: Rust stable toolchain and the platform build tools required by native dependencies.
+## Manual Windows development
 
 ```powershell
-git clone https://github.com/roxas458/OpenStillView.git
-cd OpenStillView
 cargo fmt --all
 cargo check
 cargo run
 ```
 
-Create an optimized executable manually:
+Release executable (manual only):
 
 ```powershell
 cargo build --release
 ```
-
-The executable is created at `target/release/openstillview.exe`.
 
 ## License
 
