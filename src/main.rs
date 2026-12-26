@@ -42,11 +42,13 @@ enum Work {
     Open { id: u64, path: PathBuf, rotation: u16 },
     Thumbnail { path: PathBuf },
     ScanFolder { id: u64, path: PathBuf },
+    Prefetch { path: PathBuf, rotation: u16 },
 }
 enum WorkResult {
     Opened { id: u64, path: PathBuf, animated: bool, result: anyhow::Result<(Vec<egui::ColorImage>, [usize; 2], Vec<Duration>)> },
     Thumbnail { path: PathBuf, result: anyhow::Result<egui::ColorImage> },
     FolderScanned { id: u64, path: PathBuf, images: Vec<PathBuf> },
+    Prefetched { path: PathBuf, rotation: u16, result: anyhow::Result<(egui::ColorImage, [usize; 2])> },
 }
 
 struct CachedImage {
@@ -219,8 +221,30 @@ impl OpenStillView {
                 WorkResult::Opened { .. } => {}
                 WorkResult::FolderScanned { id, path, images } if id == self.active_request && self.current_path.as_ref() == Some(&path) => {
                     self.folder_images = images.into_iter().map(|path| GalleryItem { path, requested: false }).collect();
+                    self.request_prefetch();
                 }
                 WorkResult::FolderScanned { .. } => {}
+                WorkResult::Prefetched { path, rotation, result } => {
+                    let key = (path.clone(), rotation);
+                    if !self.image_cache.contains_key(&key) {
+                        if let Ok((image, size)) = result {
+                            let bytes = size[0].saturating_mul(size[1]).saturating_mul(4);
+                            if bytes <= IMAGE_CACHE_LIMIT_BYTES {
+                                let texture = ctx.load_texture("prefetched-image", image, egui::TextureOptions::LINEAR);
+                                self.image_cache.insert(key.clone(), CachedImage { texture, size, bytes });
+                                self.image_lru.push_back(key);
+                                self.image_cache_bytes = self.image_cache_bytes.saturating_add(bytes);
+                                while self.image_cache_bytes > IMAGE_CACHE_LIMIT_BYTES {
+                                    if let Some(oldest) = self.image_lru.pop_front() {
+                                        if let Some(removed) = self.image_cache.remove(&oldest) {
+                                            self.image_cache_bytes = self.image_cache_bytes.saturating_sub(removed.bytes);
+                                        }
+                                    } else { break; }
+                                }
+                            }
+                        }
+                    }
+                }
                 WorkResult::Thumbnail { path, result } => {
                     if let Some(item) = self.folder_images.iter_mut().find(|item| item.path == path) {
                         item.requested = true;
@@ -241,6 +265,17 @@ impl OpenStillView {
                     }
                 }
             }
+        }
+    }
+
+    fn request_prefetch(&mut self) {
+        let Some(current) = self.current_path.as_ref() else { return; };
+        let Some(index) = self.folder_images.iter().position(|item| &item.path == current) else { return; };
+        let Some(next) = self.folder_images.get(index + 1).or_else(|| self.folder_images.first()) else { return; };
+        let path = next.path.clone();
+        let key = (path.clone(), self.rotation);
+        if path != *current && !self.image_cache.contains_key(&key) {
+            let _ = self.worker_tx.send(Work::Prefetch { path, rotation: self.rotation });
         }
     }
 
@@ -407,6 +442,14 @@ fn start_worker(ctx: egui::Context, epoch: Arc<AtomicU64>) -> (Sender<Work>, Rec
                 Work::Thumbnail { path } => {
                     let result = load_thumbnail(&path);
                     if result_tx.send(WorkResult::Thumbnail { path, result }).is_err() { break; }
+                    ctx.request_repaint();
+                }
+                Work::Prefetch { path, rotation } => {
+                    if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("gif")) { continue; }
+                    let result = load_image_frames(&path, rotation).map(|(mut frames, size, _delays)| {
+                        (frames.remove(0), size)
+                    });
+                    if result_tx.send(WorkResult::Prefetched { path, rotation, result }).is_err() { break; }
                     ctx.request_repaint();
                 }
                 Work::ScanFolder { id, path } => {
