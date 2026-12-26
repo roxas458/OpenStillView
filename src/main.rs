@@ -37,7 +37,7 @@ enum Work {
     Thumbnail { index: usize, path: PathBuf },
 }
 enum WorkResult {
-    Opened { id: u64, path: PathBuf, result: anyhow::Result<(Vec<egui::ColorImage>, [usize; 2])> },
+    Opened { id: u64, path: PathBuf, images: Vec<PathBuf>, result: anyhow::Result<(Vec<egui::ColorImage>, [usize; 2])> },
     Thumbnail { path: PathBuf, result: anyhow::Result<egui::ColorImage> },
 }
 
@@ -137,7 +137,7 @@ impl OpenStillView {
     fn receive_worker_results(&mut self, ctx: &egui::Context) {
         while let Ok(message) = self.worker_rx.try_recv() {
             match message {
-                WorkResult::Opened { id, path, result } if id == self.active_request => match result {
+                WorkResult::Opened { id, path, images, result } if id == self.active_request => match result {
                     Ok((frames, size)) if !frames.is_empty() => {
                         self.texture = Some(ctx.load_texture("main-image", frames[0].clone(), egui::TextureOptions::LINEAR));
                         self.image_size = Some(size);
@@ -146,8 +146,7 @@ impl OpenStillView {
                         self.last_gif_tick = Instant::now();
                         self.current_path = Some(path.clone());
                         self.zoom = 1.0;
-                        self.folder_images = find_images(path.parent().unwrap_or(Path::new(".")))
-                            .into_iter().map(|path| GalleryItem { path, thumbnail: None, requested: false }).collect();
+                        self.folder_images = images.into_iter().map(|path| GalleryItem { path, thumbnail: None, requested: false }).collect();
                         self.status = path.display().to_string();
                     }
                     Ok(_) => self.status = "Image contains no displayable frames".into(),
@@ -310,8 +309,9 @@ fn start_worker(ctx: egui::Context) -> (Sender<Work>, Receiver<WorkResult>) {
         while let Ok(work) = work_rx.recv() {
             let result = match work {
                 Work::Open { id, path, rotation } => {
+                    let images = find_images(path.parent().unwrap_or(Path::new(".")));
                     let result = load_image_frames(&path, rotation);
-                    WorkResult::Opened { id, path, result }
+                    WorkResult::Opened { id, path, images, result }
                 }
                 Work::Thumbnail { index, path } => {
                     let result = load_thumbnail(&path);
