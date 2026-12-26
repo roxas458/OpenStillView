@@ -640,7 +640,9 @@ fn decode_scaled_jpeg(path: &Path, target_dimension: u32) -> anyhow::Result<Dyna
                     .ok_or_else(|| anyhow::anyhow!("Invalid CMYK JPEG pixel buffer"))?
             )
         }
-        PixelFormat::L16 => anyhow::bail!("16-bit grayscale JPEG is not supported by the scaled JPEG path"),
+        PixelFormat::L16 => {
+            return Ok(ImageReader::open(path)?.with_guessed_format()?.limits(decoder_limits()).decode()?);
+        }
     };
     Ok(image)
 }
