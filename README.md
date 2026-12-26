@@ -2,17 +2,21 @@
 
 A lightweight, fast, and open-source image viewer for Windows, written in Rust.
 
-## Performance architecture
+## Performance and memory safeguards
 
-- Image decoding and folder enumeration run on a dedicated worker thread.
-- The UI thread only uploads ready image data to egui textures and draws the interface.
-- Recently opened static images are retained in a bounded texture cache (up to 96 MiB).
-- Thumbnail textures use an LRU cache capped at 128 entries.
-- Thumbnails are decoded on demand for visible gallery rows, in small batches.
-- Animated GIF decoding is bounded to 40 frames and 16 million aggregate frame pixels.
-- No recursive indexing, telemetry, network activity, or background folder watcher.
+- Image decoding and folder enumeration run on a single background worker, keeping UI work separate and limiting concurrent decode pressure.
+- Newer open requests invalidate queued older open requests. An already-running codec call cannot be interrupted safely; its result is discarded if it becomes stale.
+- The next static image is decoded in advance after the folder listing is available.
+- Static images larger than 4096 pixels on their longest edge are downsampled for display.
+- Source images above 40 million pixels are rejected before full decode to avoid excessive decoder allocations.
+- Recently opened static image textures use a 96 MiB estimated allocation budget.
+- Thumbnail textures use an LRU cache capped at 128 entries and are decoded on demand.
+- GIF playback uses each frame's recorded delay and is bounded to 40 frames / 16 million aggregate frame pixels.
+- EXIF orientation is applied to supported metadata-bearing image formats.
+- The status bar reports estimated image texture-cache use. It is not a measurement of total process RAM or actual GPU-driver memory.
+- No telemetry, network activity, recursive folder indexing, or background folder watcher.
 
-Cache limits are safeguards, not guarantees of a fixed total process memory footprint. GPU driver allocations and decoder working memory are additional.
+These limits are safeguards, not guarantees of fixed total process memory. Decoder working memory, UI allocations, GPU driver allocations, and the operating system are additional.
 
 ## Features
 
