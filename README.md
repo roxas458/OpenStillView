@@ -9,7 +9,7 @@ A lightweight, fast, and open-source image viewer for Windows, written in Rust.
 - The general `image` crate pipeline still decodes PNG and other non-JPEG formats as full frames. Row-streamed PNG decoding and tiled viewing are not yet implemented; no claim of universal streaming decode is made.
 
 - Decoder allocation limits are applied before decoding static images and GIF frames.
-- JPEG and PNG decoding uses the shared bounded `ImageReader` path; the current `image` crate backend still decodes full-resolution source pixels before display downsampling, so this is not yet hardware- or codec-level scaled decoding.
+- PNG and other non-JPEG formats currently use the bounded `ImageReader` path and still decode full frames before display downsampling.
 - Thumbnails remain lazy and are requested only for a small visible batch.
 
 ## Performance and memory safeguards
