@@ -642,9 +642,7 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static TEST_ID: AtomicU64 = AtomicU64::new(1);
+    static TEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
     #[test]
     fn rejects_images_over_pixel_budget() {
