@@ -10,7 +10,7 @@ use std::{
 
 use directories::ProjectDirs;
 use eframe::egui;
-use image::{AnimationDecoder, DynamicImage, ImageReader};
+use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageReader};
 use exif::{In, Tag};
 use serde::{Deserialize, Serialize};
 use sysinfo::{Pid, ProcessesToUpdate, System};
@@ -25,6 +25,7 @@ const THUMBNAIL_CACHE_LIMIT: usize = 128;
 const IMAGE_CACHE_LIMIT_BYTES: usize = 96 * 1024 * 1024;
 const MAX_SOURCE_PIXELS: u64 = 40_000_000;
 const MAX_DISPLAY_DIMENSION: u32 = 4096;
+const MAX_DECODE_ALLOCATION: u64 = 192 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -534,7 +535,8 @@ fn load_thumbnail(path: &Path) -> anyhow::Result<egui::ColorImage> {
     let reader = ImageReader::open(path)?.with_guessed_format()?;
     let (width, height) = reader.into_dimensions()?;
     ensure_pixel_limit(width, height)?;
-    let image = ImageReader::open(path)?.with_guessed_format()?.decode()?;
+    let reader = ImageReader::open(path)?.with_guessed_format()?.limits(decoder_limits());
+    let image = reader.decode()?;
     let thumb = image.thumbnail(THUMBNAIL_SIZE, THUMBNAIL_SIZE).to_rgba8();
     let size = [thumb.width() as usize, thumb.height() as usize];
     Ok(egui::ColorImage::from_rgba_unmultiplied(size, thumb.as_raw()))
@@ -546,7 +548,7 @@ fn load_image_frames(path: &Path, rotation: u16) -> anyhow::Result<(Vec<egui::Co
         let reader = ImageReader::open(path)?.with_guessed_format()?;
         let (width, height) = reader.into_dimensions()?;
         ensure_pixel_limit(width, height)?;
-        let decoded = ImageReader::open(path)?.with_guessed_format()?.decode()?;
+        let decoded = ImageReader::open(path)?.with_guessed_format()?.limits(decoder_limits()).decode()?;
         let oriented = apply_exif_orientation(path, decoded);
         let rotated = rotate_image(oriented, rotation);
         let original_size = [rotated.width() as usize, rotated.height() as usize];
@@ -556,7 +558,8 @@ fn load_image_frames(path: &Path, rotation: u16) -> anyhow::Result<(Vec<egui::Co
         return Ok((vec![egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())], original_size, vec![Duration::from_secs(1)]));
     }
 
-    let decoder = image::codecs::gif::GifDecoder::new(BufReader::new(fs::File::open(path)?))?;
+    let mut decoder = image::codecs::gif::GifDecoder::new(BufReader::new(fs::File::open(path)?))?;
+    decoder.set_limits(decoder_limits())?;
     let mut output = Vec::new();
     let mut total_pixels = 0usize;
     let mut dimensions = [0usize;2];
@@ -576,6 +579,14 @@ fn load_image_frames(path: &Path, rotation: u16) -> anyhow::Result<(Vec<egui::Co
         output.push(egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()));
     }
     Ok((output, dimensions, delays))
+}
+
+fn decoder_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SOURCE_PIXELS.min(u32::MAX as u64) as u32);
+    limits.max_image_height = Some(MAX_SOURCE_PIXELS.min(u32::MAX as u64) as u32);
+    limits.max_alloc = Some(MAX_DECODE_ALLOCATION);
+    limits
 }
 
 fn ensure_pixel_limit(width: u32, height: u32) -> anyhow::Result<()> {
@@ -647,6 +658,14 @@ fn main() -> eframe::Result<()> {
 mod tests {
     use super::*;
     static TEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+    #[test]
+    fn decoder_has_explicit_dimension_and_allocation_limits() {
+        let limits = decoder_limits();
+        assert_eq!(limits.max_alloc, Some(MAX_DECODE_ALLOCATION));
+        assert_eq!(limits.max_image_width, Some(MAX_SOURCE_PIXELS as u32));
+        assert_eq!(limits.max_image_height, Some(MAX_SOURCE_PIXELS as u32));
+    }
 
     #[test]
     fn rejects_images_over_pixel_budget() {
