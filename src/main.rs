@@ -38,7 +38,7 @@ enum Work {
 }
 enum WorkResult {
     Opened { id: u64, path: PathBuf, result: anyhow::Result<(Vec<egui::ColorImage>, [usize; 2])> },
-    Thumbnail { index: usize, result: anyhow::Result<egui::ColorImage> },
+    Thumbnail { path: PathBuf, result: anyhow::Result<egui::ColorImage> },
 }
 
 struct GalleryItem {
@@ -154,8 +154,8 @@ impl OpenStillView {
                     Err(error) => self.status = format!("Unable to decode image: {error:#}"),
                 },
                 WorkResult::Opened { .. } => {}
-                WorkResult::Thumbnail { index, result } => {
-                    if let Some(item) = self.folder_images.get_mut(index) {
+                WorkResult::Thumbnail { path, result } => {
+                    if let Some(item) = self.folder_images.iter_mut().find(|item| item.path == path) {
                         if let Ok(image) = result {
                             item.thumbnail = Some(ctx.load_texture(
                                 format!("thumbnail-{index}"), image, egui::TextureOptions::LINEAR
@@ -315,7 +315,7 @@ fn start_worker(ctx: egui::Context) -> (Sender<Work>, Receiver<WorkResult>) {
                 }
                 Work::Thumbnail { index, path } => {
                     let result = load_thumbnail(&path);
-                    WorkResult::Thumbnail { index, result }
+                    WorkResult::Thumbnail { path, result }
                 }
             };
             if result_tx.send(result).is_err() { break; }
