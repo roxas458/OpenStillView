@@ -254,24 +254,28 @@ impl eframe::App for OpenStillView {
 
         if self.show_sidebar && !self.folder_images.is_empty() {
             self.ensure_thumbnails(ctx);
+            let rows: Vec<(PathBuf, Option<egui::TextureHandle>)> = self.folder_images.iter()
+                .map(|item| (item.path.clone(), item.thumbnail.clone()))
+                .collect();
+            let current_path = self.current_path.clone();
             egui::SidePanel::left("thumbnail_sidebar").resizable(true).default_width(160.0).width_range(112.0..=260.0).show(ctx, |ui| {
                 ui.heading("This folder");
-                ui.label(format!("{} images", self.folder_images.len()));
+                ui.label(format!("{} images", rows.len()));
                 ui.separator();
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    for item in &self.folder_images {
-                        let selected = self.current_path.as_ref() == Some(&item.path);
-                        let name = item.path.file_name().and_then(|n| n.to_str()).unwrap_or("Image");
+                    for (path, thumbnail) in &rows {
+                        let selected = current_path.as_ref() == Some(path);
+                        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("Image");
                         ui.horizontal(|ui| {
-                            if let Some(texture) = &item.thumbnail {
+                            if let Some(texture) = thumbnail {
                                 if ui.add(egui::ImageButton::new(egui::Image::new(texture).fit_to_exact_size(egui::vec2(64.0, 64.0)))).clicked() {
-                                    self.open_image(item.path.clone(), ctx);
+                                    self.open_image(path.clone(), ctx);
                                 }
                             } else if ui.button("Preview").clicked() {
-                                self.open_image(item.path.clone(), ctx);
+                                self.open_image(path.clone(), ctx);
                             }
                             if ui.selectable_label(selected, name).clicked() {
-                                self.open_image(item.path.clone(), ctx);
+                                self.open_image(path.clone(), ctx);
                             }
                         });
                         ui.separator();
