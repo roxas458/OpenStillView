@@ -3,7 +3,7 @@ use std::{
     fs,
     io::BufReader,
     path::{Path, PathBuf},
-    sync::{atomic::{AtomicU64, Ordering}, mpsc::{self, Receiver, Sender}, Arc},
+    sync::{atomic::{AtomicU64, Ordering}, mpsc::{self, Receiver, SyncSender, TrySendError}, Arc},
     thread,
     time::{Duration, Instant},
 };
@@ -80,7 +80,7 @@ struct OpenStillView {
     gif_index: usize,
     last_gif_tick: Instant,
     gif_delays: Vec<Duration>,
-    worker_tx: Sender<Work>,
+    worker_tx: SyncSender<Work>,
     worker_rx: Receiver<WorkResult>,
     next_request: u64,
     active_request: u64,
@@ -125,7 +125,7 @@ impl OpenStillView {
             self.next_request = self.next_request.wrapping_add(1).max(1);
             self.active_request = id;
             self.request_epoch.store(id, Ordering::Relaxed);
-            let _ = self.worker_tx.send(Work::ScanDirectory { id, folder });
+            let _ = self.worker_tx.try_send(Work::ScanDirectory { id, folder });
         }
     }
 
@@ -143,7 +143,7 @@ impl OpenStillView {
             self.gif_index = 0;
             self.zoom = 1.0;
             self.status = path.display().to_string();
-            let _ = self.worker_tx.send(Work::ScanFolder { id, path: path.clone() });
+            let _ = self.worker_tx.try_send(Work::ScanFolder { id, path: path.clone() });
             self.image_lru.retain(|key| key != &cache_key);
             self.image_lru.push_back(cache_key);
             return;
@@ -155,7 +155,7 @@ impl OpenStillView {
         self.status = format!("Loading {}…", path.file_name().unwrap_or_default().to_string_lossy());
         self.settings.last_folder = path.parent().map(Path::to_path_buf);
         self.save_settings();
-        let _ = self.worker_tx.send(Work::Open { id, path, rotation: self.rotation });
+        let _ = self.worker_tx.try_send(Work::Open { id, path, rotation: self.rotation });
     }
 
     fn move_image(&mut self, offset: isize) {
@@ -293,7 +293,7 @@ impl OpenStillView {
         let path = next.path.clone();
         let key = (path.clone(), self.rotation);
         if path != *current && !self.image_cache.contains_key(&key) {
-            let _ = self.worker_tx.send(Work::Prefetch { request_id: self.active_request, path, rotation: self.rotation });
+            let _ = self.worker_tx.try_send(Work::Prefetch { request_id: self.active_request, path, rotation: self.rotation });
         }
     }
 
@@ -302,7 +302,9 @@ impl OpenStillView {
             if let Some(item) = self.folder_images.get_mut(index) {
                 if !self.thumbnail_cache.contains_key(&item.path) && !item.requested {
                     item.requested = true;
-                    let _ = self.worker_tx.send(Work::Thumbnail { path: item.path.clone() });
+                    if let Err(TrySendError::Full(_)) = self.worker_tx.try_send(Work::Thumbnail { path: item.path.clone() }) {
+                        item.requested = false;
+                    }
                 }
             }
         }
@@ -310,6 +312,11 @@ impl OpenStillView {
 
     fn tick_gif(&mut self, ctx: &egui::Context) {
         if self.gif_frames.len() <= 1 { return; }
+        let focused = ctx.input(|input| input.focused);
+        if !focused {
+            self.last_gif_tick = Instant::now();
+            return;
+        }
         let delay = self.gif_delays.get(self.gif_index).copied().unwrap_or(Duration::from_millis(100)).max(Duration::from_millis(20));
         if self.last_gif_tick.elapsed() >= delay {
             self.gif_index = (self.gif_index + 1) % self.gif_frames.len();
@@ -436,8 +443,8 @@ impl eframe::App for OpenStillView {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) { self.save_settings(); }
 }
 
-fn start_worker(ctx: egui::Context, epoch: Arc<AtomicU64>) -> (Sender<Work>, Receiver<WorkResult>) {
-    let (work_tx, work_rx) = mpsc::channel::<Work>();
+fn start_worker(ctx: egui::Context, epoch: Arc<AtomicU64>) -> (SyncSender<Work>, Receiver<WorkResult>) {
+    let (work_tx, work_rx) = mpsc::sync_channel::<Work>(24);
     let (result_tx, result_rx) = mpsc::channel::<WorkResult>();
     thread::Builder::new().name("openstillview-decoder".into()).spawn(move || {
         while let Ok(work) = work_rx.recv() {
