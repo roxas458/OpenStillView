@@ -412,7 +412,7 @@ impl eframe::App for OpenStillView {
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if let Some([w, h]) = self.image_size { ui.label(format!("{w} × {h}")); ui.separator(); }
-                ui.label(match self.status.as_str() { "Open an image or drop a file here" => tr("Open an image or drop a file here", "Откройте или перетащите изображение"), "No supported images found in this folder" => tr("No supported images found in this folder", "В папке нет поддерживаемых изображений"), _ => &self.status });
+                ui.label(if ru { translate_status(&self.status) } else { self.status.clone() });
                 ui.separator();
                 ui.label(format!("Cache {:.1} MiB · RAM {:.0} MiB · CPU {:.1}%", self.image_cache_bytes as f32 / 1_048_576.0, self.runtime_metrics.memory_bytes as f64 / 1_048_576.0, self.runtime_metrics.cpu_percent));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -983,21 +983,21 @@ fn run_benchmark(folder: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn app_icon() -> egui::IconData {
-    let mut rgba = Vec::with_capacity(64 * 64 * 4);
-    for y in 0i32..64 {
-        for x in 0i32..64 {
-            let color = if !(4..60).contains(&x) || !(4..60).contains(&y) { [0,0,0,0] }
-            else if (10..54).contains(&x) && (14..50).contains(&y) {
-                if (x-43)*(x-43)+(y-23)*(y-23) <= 25 { [248,209,111,255] }
-                else if y >= 46-(x-24).abs().min(20) || y >= 48-(x-42).abs().min(12) { [68,188,171,255] }
-                else { [30,55,78,255] }
-            } else { [45,105,159,255] };
-            rgba.extend_from_slice(&color);
-        }
-    }
-    egui::IconData { rgba, width: 64, height: 64 }
+mod icon;
+fn translate_status(status: &str) -> String {
+    if let Some(value) = status.strip_prefix("Loading ") { return format!("Загрузка {value}"); }
+    if let Some(value) = status.strip_prefix("Scanning ") { return format!("Сканирование {value}"); }
+    if let Some(value) = status.strip_prefix("Unable to decode image: ") { return format!("Не удалось открыть изображение: {value}"); }
+    if let Some((path, time)) = status.rsplit_once(" · decoded in ") { return format!("{path} · декодирование: {}", time.replace(" ms", " мс")); }
+    match status {
+        "Open an image or drop a file here" => "Откройте или перетащите изображение",
+        "No supported images found in this folder" => "В папке нет поддерживаемых изображений",
+        "Background queue is busy; please retry in a moment" => "Очередь занята, повторите попытку",
+        "Image contains no displayable frames" => "Нет кадров для отображения",
+        _ => status,
+    }.to_owned()
 }
+fn app_icon() -> egui::IconData { egui::IconData { rgba: icon::icon_rgba(), width: 64, height: 64 } }
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
