@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     fs,
+    fmt::Write as FmtWrite,
     io::BufReader,
     path::{Path, PathBuf},
     sync::{atomic::{AtomicU64, Ordering}, mpsc::{self, Receiver, SyncSender, TrySendError}, Arc},
@@ -630,9 +631,9 @@ fn decode_scaled_jpeg(path: &Path, target_dimension: u32) -> anyhow::Result<Dyna
                 let m = u16::from(pixel[1]);
                 let y = u16::from(pixel[2]);
                 let k = u16::from(pixel[3]);
-                rgb.push((255u16.saturating_sub((c + k).min(255))) as u8);
-                rgb.push((255u16.saturating_sub((m + k).min(255))) as u8);
-                rgb.push((255u16.saturating_sub((y + k).min(255))) as u8);
+                rgb.push((((255 - c) * (255 - k) + 127) / 255) as u8);
+                rgb.push((((255 - m) * (255 - k) + 127) / 255) as u8);
+                rgb.push((((255 - y) * (255 - k) + 127) / 255) as u8);
             }
             DynamicImage::ImageRgb8(
                 RgbImage::from_raw(width_u32, height_u32, rgb)
@@ -708,7 +709,81 @@ fn load_settings() -> Settings {
         .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
 }
 
+fn csv_escape(value: &str) -> String {
+    format!("\"{}\"", value.replace('"', "\"\""))
+}
+
+fn run_benchmark(folder: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(folder.is_dir(), "Benchmark path is not a directory: {}", folder.display());
+    let images = find_images(folder);
+    anyhow::ensure!(!images.is_empty(), "No supported images found in {}", folder.display());
+
+    let mut system = System::new();
+    let pid = Pid::from_u32(std::process::id());
+    let mut csv = String::from("file,width,height,decode_ms,process_ram_mib,process_cpu_percent,status\n");
+    let mut total_ms = 0u128;
+    let mut successful = 0usize;
+    let mut failed = 0usize;
+    let mut peak_ram = 0u64;
+
+    for path in &images {
+        let started = Instant::now();
+        let result = load_image_frames(path, 0);
+        let elapsed = started.elapsed().as_millis();
+        total_ms = total_ms.saturating_add(elapsed);
+        system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+        let (ram, cpu) = system.process(pid)
+            .map(|process| (process.memory(), process.cpu_usage()))
+            .unwrap_or((0, 0.0));
+        peak_ram = peak_ram.max(ram);
+
+        match result {
+            Ok((frames, size, _)) if !frames.is_empty() => {
+                successful += 1;
+                let _ = writeln!(
+                    &mut csv,
+                    "{},{},{},{},{:.2},{:.1},ok",
+                    csv_escape(&path.to_string_lossy()),
+                    size[0], size[1], elapsed,
+                    ram as f64 / 1_048_576.0, cpu
+                );
+            }
+            Ok(_) => {
+                failed += 1;
+                let _ = writeln!(&mut csv, "{},0,0,{},{:.2},{:.1},empty",
+                    csv_escape(&path.to_string_lossy()), elapsed,
+                    ram as f64 / 1_048_576.0, cpu);
+            }
+            Err(error) => {
+                failed += 1;
+                let _ = writeln!(&mut csv, "{},0,0,{},{:.2},{:.1},{}",
+                    csv_escape(&path.to_string_lossy()), elapsed,
+                    ram as f64 / 1_048_576.0, cpu, csv_escape(&format!("{error:#}")));
+            }
+        }
+    }
+
+    let report = folder.join("openstillview-benchmark.csv");
+    fs::write(&report, csv)?;
+    let average = if successful + failed > 0 { total_ms as f64 / (successful + failed) as f64 } else { 0.0 };
+    println!("OpenStillView benchmark");
+    println!("Files: {} | decoded: {} | failed: {}", images.len(), successful, failed);
+    println!("Average decode time: {:.1} ms", average);
+    println!("Peak sampled process RAM: {:.1} MiB", peak_ram as f64 / 1_048_576.0);
+    println!("CSV report: {}", report.display());
+    Ok(())
+}
+
 fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|arg| arg == "--benchmark") {
+        let folder = args.get(2).map(PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        if let Err(error) = run_benchmark(&folder) {
+            eprintln!("Benchmark failed: {error:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_title("OpenStillView")
             .with_inner_size([1180.0,780.0]).with_min_inner_size([720.0,480.0]),
