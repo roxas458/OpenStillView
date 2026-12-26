@@ -22,3 +22,20 @@ jobs:
           name: OpenStillView-0.1.0-Windows-x64
           path: target/x86_64-pc-windows-msvc/release/openstillview.exe
           if-no-files-found: error
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+      - name: Build installer
+        shell: pwsh
+        run: |
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer\OpenStillView.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build portable ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -Path target/x86_64-pc-windows-msvc/release/openstillview.exe -DestinationPath dist/OpenStillView-0.1.0-Portable-x64.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenStillView-0.1.0-Distribution
+          path: dist/*
+          if-no-files-found: error
