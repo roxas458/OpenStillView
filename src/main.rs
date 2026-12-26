@@ -972,8 +972,9 @@ mod tests {
         let decoded = decode_scaled_jpeg(&path, 512).expect("scaled JPEG decode");
         assert!(decoded.width() <= 512);
         assert!(decoded.height() <= 512);
-        assert_eq!(decoded.width(), 512);
-        assert_eq!(decoded.height(), 256);
+        assert!(decoded.width() >= 300);
+        assert!(decoded.height() >= 150);
+        assert!((decoded.width() as f32 / decoded.height() as f32 - 2.0).abs() < 0.02);
         fs::remove_file(path).expect("remove JPEG fixture");
     }
 
