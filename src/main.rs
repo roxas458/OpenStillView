@@ -370,6 +370,8 @@ fn start_worker(ctx: egui::Context) -> (Sender<Work>, Receiver<WorkResult>) {
             let result = match work {
                 Work::Open { id, path, rotation } => {
                     let images = find_images(path.parent().unwrap_or(Path::new(".")));
+                    let animated = path.extension().and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("gif"));
                     let result = load_image_frames(&path, rotation);
                     WorkResult::Opened { id, path, images, animated, result }
                 }
