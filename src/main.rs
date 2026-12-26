@@ -685,11 +685,11 @@ mod tests {
         let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
         let folder = std::env::temp_dir().join(format!("openstillview-stress-{}-{id}", std::process::id()));
         fs::create_dir_all(&folder).expect("create stress directory");
-        for index in 0..1500 {
+        for index in 0..10_000 {
             fs::write(folder.join(format!("image-{index:04}.jpg")), []).expect("create fixture");
         }
         let images = find_images(&folder);
-        assert_eq!(images.len(), 1500);
+        assert_eq!(images.len(), 10_000);
         assert!(images.windows(2).all(|pair| pair[0] <= pair[1]));
         fs::remove_dir_all(folder).expect("remove stress directory");
     }
