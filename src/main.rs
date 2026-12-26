@@ -13,6 +13,7 @@ use eframe::egui;
 use image::{AnimationDecoder, DynamicImage, ImageReader};
 use exif::{In, Tag};
 use serde::{Deserialize, Serialize};
+use sysinfo::{Pid, ProcessesToUpdate, System};
 
 const EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "bmp", "gif", "tif", "tiff", "webp"];
 const THUMBNAIL_SIZE: u32 = 96;
@@ -53,6 +54,30 @@ enum WorkResult {
     Prefetched { request_id: u64, path: PathBuf, rotation: u16, result: anyhow::Result<(egui::ColorImage, [usize; 2])> },
 }
 
+struct RuntimeMetrics {
+    system: System,
+    last_refresh: Instant,
+    memory_bytes: u64,
+    cpu_percent: f32,
+}
+
+impl RuntimeMetrics {
+    fn new() -> Self {
+        Self { system: System::new(), last_refresh: Instant::now() - Duration::from_secs(2), memory_bytes: 0, cpu_percent: 0.0 }
+    }
+
+    fn refresh(&mut self) {
+        if self.last_refresh.elapsed() < Duration::from_secs(1) { return; }
+        let pid = Pid::from_u32(std::process::id());
+        self.system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+        if let Some(process) = self.system.process(pid) {
+            self.memory_bytes = process.memory();
+            self.cpu_percent = process.cpu_usage();
+        }
+        self.last_refresh = Instant::now();
+    }
+}
+
 struct CachedImage {
     texture: egui::TextureHandle,
     size: [usize; 2],
@@ -90,6 +115,7 @@ struct OpenStillView {
     image_lru: VecDeque<(PathBuf, u16)>,
     image_cache_bytes: usize,
     request_epoch: Arc<AtomicU64>,
+    runtime_metrics: RuntimeMetrics,
 }
 
 impl OpenStillView {
@@ -107,6 +133,7 @@ impl OpenStillView {
             thumbnail_cache: HashMap::new(), thumbnail_lru: VecDeque::new(),
             image_cache: HashMap::new(), image_lru: VecDeque::new(), image_cache_bytes: 0,
             request_epoch,
+            runtime_metrics: RuntimeMetrics::new(),
         }
     }
 
@@ -332,6 +359,7 @@ impl OpenStillView {
 impl eframe::App for OpenStillView {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.receive_worker_results(ctx);
+        self.runtime_metrics.refresh();
         self.tick_gif(ctx);
 
         if ctx.input(|i| i.key_pressed(egui::Key::O) && i.modifiers.ctrl) { self.open_dialog(); }
@@ -368,7 +396,7 @@ impl eframe::App for OpenStillView {
                 if let Some([w, h]) = self.image_size { ui.label(format!("{w} × {h}")); ui.separator(); }
                 ui.label(&self.status);
                 ui.separator();
-                ui.label(format!("Texture cache: {:.1} / 96 MiB", self.image_cache_bytes as f32 / 1_048_576.0));
+                ui.label(format!("Cache {:.1} MiB · RAM {:.0} MiB · CPU {:.1}%", self.image_cache_bytes as f32 / 1_048_576.0, self.runtime_metrics.memory_bytes as f64 / 1_048_576.0, self.runtime_metrics.cpu_percent));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(if self.dark_mode { "☀ Light" } else { "☾ Dark" }).clicked() {
                         self.dark_mode = !self.dark_mode;
