@@ -152,7 +152,9 @@ impl OpenStillView {
             self.next_request = self.next_request.wrapping_add(1).max(1);
             self.active_request = id;
             self.request_epoch.store(id, Ordering::Relaxed);
-            let _ = self.worker_tx.try_send(Work::ScanDirectory { id, folder });
+            if self.worker_tx.try_send(Work::ScanDirectory { id, folder }).is_err() {
+                self.status = "Background queue is busy; please retry in a moment".into();
+            }
         }
     }
 
@@ -182,7 +184,9 @@ impl OpenStillView {
         self.status = format!("Loading {}…", path.file_name().unwrap_or_default().to_string_lossy());
         self.settings.last_folder = path.parent().map(Path::to_path_buf);
         self.save_settings();
-        let _ = self.worker_tx.try_send(Work::Open { id, path, rotation: self.rotation });
+        if self.worker_tx.try_send(Work::Open { id, path, rotation: self.rotation }).is_err() {
+            self.status = "Background queue is busy; please retry in a moment".into();
+        }
     }
 
     fn move_image(&mut self, offset: isize) {
@@ -654,7 +658,7 @@ mod tests {
     fn downscales_large_display_images_without_changing_aspect_ratio() {
         let image = DynamicImage::new_rgba8(5000, 2500);
         let result = downsample_for_display(image);
-        assert_eq!(result.dimensions(), (4096, 2048));
+        assert_eq!((result.width(), result.height()), (4096, 2048));
     }
 
     #[test]
