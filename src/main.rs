@@ -11,6 +11,7 @@ use std::{
 use directories::ProjectDirs;
 use eframe::egui;
 use image::{AnimationDecoder, DynamicImage, ImageReader};
+use exif::{In, Tag};
 use serde::{Deserialize, Serialize};
 
 const EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "bmp", "gif", "tif", "tiff", "webp"];
@@ -418,6 +419,9 @@ fn start_worker(ctx: egui::Context, epoch: Arc<AtomicU64>) -> (Sender<Work>, Rec
 }
 
 fn load_thumbnail(path: &Path) -> anyhow::Result<egui::ColorImage> {
+    let reader = ImageReader::open(path)?.with_guessed_format()?;
+    let (width, height) = reader.into_dimensions()?;
+    ensure_pixel_limit(width, height)?;
     let image = ImageReader::open(path)?.with_guessed_format()?.decode()?;
     let thumb = image.thumbnail(THUMBNAIL_SIZE, THUMBNAIL_SIZE).to_rgba8();
     let size = [thumb.width() as usize, thumb.height() as usize];
@@ -427,10 +431,17 @@ fn load_thumbnail(path: &Path) -> anyhow::Result<egui::ColorImage> {
 fn load_image_frames(path: &Path, rotation: u16) -> anyhow::Result<(Vec<egui::ColorImage>, [usize; 2])> {
     let is_gif = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("gif"));
     if !is_gif {
-        let image = ImageReader::open(path)?.with_guessed_format()?.decode()?;
-        let rotated = rotate_image(image, rotation).to_rgba8();
-        let size = [rotated.width() as usize, rotated.height() as usize];
-        return Ok((vec![egui::ColorImage::from_rgba_unmultiplied(size, rotated.as_raw())], size));
+        let reader = ImageReader::open(path)?.with_guessed_format()?;
+        let (width, height) = reader.into_dimensions()?;
+        ensure_pixel_limit(width, height)?;
+        let decoded = ImageReader::open(path)?.with_guessed_format()?.decode()?;
+        let oriented = apply_exif_orientation(path, decoded);
+        let rotated = rotate_image(oriented, rotation);
+        let original_size = [rotated.width() as usize, rotated.height() as usize];
+        let display = downsample_for_display(rotated);
+        let rgba = display.to_rgba8();
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        return Ok((vec![egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())], original_size));
     }
 
     let decoder = image::codecs::gif::GifDecoder::new(BufReader::new(fs::File::open(path)?))?;
@@ -449,6 +460,40 @@ fn load_image_frames(path: &Path, rotation: u16) -> anyhow::Result<(Vec<egui::Co
         output.push(egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()));
     }
     Ok((output, dimensions))
+}
+
+fn ensure_pixel_limit(width: u32, height: u32) -> anyhow::Result<()> {
+    let pixels = u64::from(width).saturating_mul(u64::from(height));
+    anyhow::ensure!(pixels <= MAX_SOURCE_PIXELS, "Image is too large ({width} × {height}); maximum supported size is {MAX_SOURCE_PIXELS} pixels");
+    Ok(())
+}
+
+fn downsample_for_display(image: DynamicImage) -> DynamicImage {
+    let (width, height) = (image.width(), image.height());
+    let largest = width.max(height);
+    if largest <= MAX_DISPLAY_DIMENSION { return image; }
+    let scale = MAX_DISPLAY_DIMENSION as f64 / largest as f64;
+    let target_width = ((width as f64 * scale).round() as u32).max(1);
+    let target_height = ((height as f64 * scale).round() as u32).max(1);
+    image.resize_exact(target_width, target_height, image::imageops::FilterType::Triangle)
+}
+
+fn apply_exif_orientation(path: &Path, image: DynamicImage) -> DynamicImage {
+    let Ok(file) = fs::File::open(path) else { return image; };
+    let mut reader = BufReader::new(file);
+    let Ok(metadata) = exif::Reader::new().read_from_container(&mut reader) else { return image; };
+    let orientation = metadata.get_field(Tag::Orientation, In::PRIMARY)
+        .and_then(|field| field.value.get_uint(0)).unwrap_or(1);
+    match orientation {
+        2 => image.fliph(),
+        3 => image.rotate180(),
+        4 => image.flipv(),
+        5 => image.rotate90().fliph(),
+        6 => image.rotate90(),
+        7 => image.rotate270().fliph(),
+        8 => image.rotate270(),
+        _ => image,
+    }
 }
 
 fn rotate_image(image: DynamicImage, degrees: u16) -> DynamicImage {
