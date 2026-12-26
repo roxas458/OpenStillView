@@ -244,7 +244,8 @@ impl OpenStillView {
                     let key = (path.clone(), rotation);
                     if !self.image_cache.contains_key(&key) {
                         if let Ok((image, size)) = result {
-                            let bytes = size[0].saturating_mul(size[1]).saturating_mul(4);
+                            let texture_size = image.size;
+                            let bytes = texture_size[0].saturating_mul(texture_size[1]).saturating_mul(4);
                             if bytes <= IMAGE_CACHE_LIMIT_BYTES {
                                 let texture = ctx.load_texture("prefetched-image", image, egui::TextureOptions::LINEAR);
                                 self.image_cache.insert(key.clone(), CachedImage { texture, size, bytes });
@@ -358,6 +359,8 @@ impl eframe::App for OpenStillView {
             ui.horizontal(|ui| {
                 if let Some([w, h]) = self.image_size { ui.label(format!("{w} × {h}")); ui.separator(); }
                 ui.label(&self.status);
+                ui.separator();
+                ui.label(format!("Texture cache: {:.1} / 96 MiB", self.image_cache_bytes as f32 / 1_048_576.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(if self.dark_mode { "☀ Light" } else { "☾ Dark" }).clicked() {
                         self.dark_mode = !self.dark_mode;
