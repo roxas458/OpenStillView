@@ -1,4 +1,5 @@
 use std::{
+    collections::{HashMap, VecDeque},
     fs,
     io::BufReader,
     path::{Path, PathBuf},
@@ -18,6 +19,7 @@ const MAX_ZOOM: f32 = 8.0;
 const MIN_ZOOM: f32 = 0.1;
 const MAX_GIF_FRAMES: usize = 40;
 const MAX_GIF_TOTAL_PIXELS: usize = 16_000_000;
+const THUMBNAIL_CACHE_LIMIT: usize = 128;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -34,7 +36,7 @@ impl Default for Settings {
 
 enum Work {
     Open { id: u64, path: PathBuf, rotation: u16 },
-    Thumbnail { index: usize, path: PathBuf },
+    Thumbnail { path: PathBuf },
 }
 enum WorkResult {
     Opened { id: u64, path: PathBuf, images: Vec<PathBuf>, result: anyhow::Result<(Vec<egui::ColorImage>, [usize; 2])> },
@@ -66,6 +68,8 @@ struct OpenStillView {
     worker_rx: Receiver<WorkResult>,
     next_request: u64,
     active_request: u64,
+    thumbnail_cache: HashMap<PathBuf, egui::TextureHandle>,
+    thumbnail_lru: VecDeque<PathBuf>,
 }
 
 impl OpenStillView {
@@ -79,6 +83,7 @@ impl OpenStillView {
             show_sidebar: settings.show_sidebar, dark_mode: settings.dark_mode, fullscreen: false,
             settings, gif_frames: Vec::new(), gif_index: 0, last_gif_tick: Instant::now(),
             worker_tx, worker_rx, next_request: 1, active_request: 0,
+            thumbnail_cache: HashMap::new(), thumbnail_lru: VecDeque::new(),
         }
     }
 
@@ -146,7 +151,10 @@ impl OpenStillView {
                         self.last_gif_tick = Instant::now();
                         self.current_path = Some(path.clone());
                         self.zoom = 1.0;
-                        self.folder_images = images.into_iter().map(|path| GalleryItem { path, thumbnail: None, requested: false }).collect();
+                        self.folder_images = images.into_iter().map(|path| {
+                            let thumbnail = self.thumbnail_cache.get(&path).cloned();
+                            GalleryItem { path, thumbnail, requested: false }
+                        }).collect();
                         self.status = path.display().to_string();
                     }
                     Ok(_) => self.status = "Image contains no displayable frames".into(),
@@ -156,9 +164,19 @@ impl OpenStillView {
                 WorkResult::Thumbnail { path, result } => {
                     if let Some(item) = self.folder_images.iter_mut().find(|item| item.path == path) {
                         if let Ok(image) = result {
-                            item.thumbnail = Some(ctx.load_texture(
-                                format!("thumbnail-{index}"), image, egui::TextureOptions::LINEAR
-                            ));
+                            let texture = ctx.load_texture(
+                                format!("thumbnail-{}", path.file_name().unwrap_or_default().to_string_lossy()),
+                                image, egui::TextureOptions::LINEAR
+                            );
+                            item.thumbnail = Some(texture.clone());
+                            self.thumbnail_cache.insert(path.clone(), texture);
+                            self.thumbnail_lru.retain(|cached| cached != &path);
+                            self.thumbnail_lru.push_back(path.clone());
+                            while self.thumbnail_lru.len() > THUMBNAIL_CACHE_LIMIT {
+                                if let Some(oldest) = self.thumbnail_lru.pop_front() {
+                                    self.thumbnail_cache.remove(&oldest);
+                                }
+                            }
                         }
                     }
                 }
@@ -171,7 +189,7 @@ impl OpenStillView {
             if let Some(item) = self.folder_images.get_mut(index) {
                 if item.thumbnail.is_none() && !item.requested {
                     item.requested = true;
-                    let _ = self.worker_tx.send(Work::Thumbnail { index, path: item.path.clone() });
+                    let _ = self.worker_tx.send(Work::Thumbnail { path: item.path.clone() });
                 }
             }
         }
@@ -313,7 +331,7 @@ fn start_worker(ctx: egui::Context) -> (Sender<Work>, Receiver<WorkResult>) {
                     let result = load_image_frames(&path, rotation);
                     WorkResult::Opened { id, path, images, result }
                 }
-                Work::Thumbnail { index, path } => {
+                Work::Thumbnail { path } => {
                     let result = load_thumbnail(&path);
                     WorkResult::Thumbnail { path, result }
                 }
