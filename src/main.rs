@@ -3,7 +3,7 @@ use std::{
     fs,
     io::BufReader,
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{atomic::{AtomicU64, Ordering}, mpsc::{self, Receiver, Sender}, Arc},
     thread,
     time::{Duration, Instant},
 };
@@ -21,6 +21,8 @@ const MAX_GIF_FRAMES: usize = 40;
 const MAX_GIF_TOTAL_PIXELS: usize = 16_000_000;
 const THUMBNAIL_CACHE_LIMIT: usize = 128;
 const IMAGE_CACHE_LIMIT_BYTES: usize = 96 * 1024 * 1024;
+const MAX_SOURCE_PIXELS: u64 = 40_000_000;
+const MAX_DISPLAY_DIMENSION: u32 = 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -81,13 +83,15 @@ struct OpenStillView {
     image_cache: HashMap<(PathBuf, u16), CachedImage>,
     image_lru: VecDeque<(PathBuf, u16)>,
     image_cache_bytes: usize,
+    request_epoch: Arc<AtomicU64>,
 }
 
 impl OpenStillView {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let settings = load_settings();
         cc.egui_ctx.set_visuals(if settings.dark_mode { egui::Visuals::dark() } else { egui::Visuals::light() });
-        let (worker_tx, worker_rx) = start_worker(cc.egui_ctx.clone());
+        let request_epoch = Arc::new(AtomicU64::new(0));
+        let (worker_tx, worker_rx) = start_worker(cc.egui_ctx.clone(), request_epoch.clone());
         Self {
             current_path: None, folder_images: Vec::new(), texture: None, image_size: None,
             status: "Open an image or drop a file here".into(), zoom: 1.0, rotation: 0,
@@ -96,6 +100,7 @@ impl OpenStillView {
             worker_tx, worker_rx, next_request: 1, active_request: 0,
             thumbnail_cache: HashMap::new(), thumbnail_lru: VecDeque::new(),
             image_cache: HashMap::new(), image_lru: VecDeque::new(), image_cache_bytes: 0,
+            request_epoch,
         }
     }
 
@@ -121,6 +126,7 @@ impl OpenStillView {
             let id = self.next_request;
             self.next_request = self.next_request.wrapping_add(1).max(1);
             self.active_request = id;
+            self.request_epoch.store(id, Ordering::Relaxed);
             self.texture = Some(cached.texture.clone());
             self.image_size = Some(cached.size);
             self.current_path = Some(path.clone());
@@ -136,6 +142,7 @@ impl OpenStillView {
         let id = self.next_request;
         self.next_request = self.next_request.wrapping_add(1).max(1);
         self.active_request = id;
+        self.request_epoch.store(id, Ordering::Relaxed);
         self.status = format!("Loading {}…", path.file_name().unwrap_or_default().to_string_lossy());
         self.settings.last_folder = path.parent().map(Path::to_path_buf);
         self.save_settings();
@@ -371,16 +378,20 @@ impl eframe::App for OpenStillView {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) { self.save_settings(); }
 }
 
-fn start_worker(ctx: egui::Context) -> (Sender<Work>, Receiver<WorkResult>) {
+fn start_worker(ctx: egui::Context, epoch: Arc<AtomicU64>) -> (Sender<Work>, Receiver<WorkResult>) {
     let (work_tx, work_rx) = mpsc::channel::<Work>();
     let (result_tx, result_rx) = mpsc::channel::<WorkResult>();
     thread::Builder::new().name("openstillview-decoder".into()).spawn(move || {
         while let Ok(work) = work_rx.recv() {
+            if let Work::Open { id, .. } = &work {
+                if *id != epoch.load(Ordering::Relaxed) { continue; }
+            }
             match work {
                 Work::Open { id, path, rotation } => {
                     let animated = path.extension().and_then(|e| e.to_str())
                         .is_some_and(|e| e.eq_ignore_ascii_case("gif"));
                     let result = load_image_frames(&path, rotation);
+                    if id != epoch.load(Ordering::Relaxed) { continue; }
                     if result_tx.send(WorkResult::Opened {
                         id, path: path.clone(), animated, result
                     }).is_err() { break; }
