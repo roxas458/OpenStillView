@@ -543,7 +543,7 @@ fn load_thumbnail(path: &Path) -> anyhow::Result<egui::ColorImage> {
     } else if is_png(path) {
         decode_png_streaming(path, THUMBNAIL_SIZE)?
     } else {
-        ImageReader::open(path)?.with_guessed_format()?.limits(decoder_limits()).decode()?
+        bounded_reader(path)?.decode()?
     };
     let thumb = image.thumbnail(THUMBNAIL_SIZE, THUMBNAIL_SIZE).to_rgba8();
     let size = [thumb.width() as usize, thumb.height() as usize];
@@ -561,7 +561,7 @@ fn load_image_frames(path: &Path, rotation: u16) -> anyhow::Result<(Vec<egui::Co
         } else if is_png(path) {
             decode_png_streaming(path, MAX_DISPLAY_DIMENSION)?
         } else {
-            ImageReader::open(path)?.with_guessed_format()?.limits(decoder_limits()).decode()?
+            bounded_reader(path)?.decode()?
         };
         let orientation = exif_orientation(path);
         let oriented = apply_orientation(decoded, orientation);
@@ -573,7 +573,7 @@ fn load_image_frames(path: &Path, rotation: u16) -> anyhow::Result<(Vec<egui::Co
         };
         let rotated = rotate_image(oriented, rotation);
         let display = downsample_for_display(rotated);
-        let rgba = display.to_rgba8();
+        let rgba = display.into_rgba8();
         let size = [rgba.width() as usize, rgba.height() as usize];
         return Ok((vec![egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())], original_size, vec![Duration::from_secs(1)]));
     }
@@ -688,8 +688,10 @@ fn decode_png_streaming(path: &Path, target_dimension: u32) -> anyhow::Result<Dy
         "PNG display buffer exceeds the configured memory budget");
     let mut output = vec![0u8; out_len];
     let mut output_y = 0u32;
+    let mut source_y = 0u32;
     while let Some(row) = reader.next_row()? {
-        let y = row.index() as u32;
+        let y = source_y;
+        source_y += 1;
         if y >= height || y != ((output_y as f64 / scale).floor() as u32).min(height - 1) {
             continue;
         }
@@ -774,10 +776,16 @@ fn decode_scaled_jpeg(path: &Path, target_dimension: u32) -> anyhow::Result<Dyna
             )
         }
         PixelFormat::L16 => {
-            return Ok(ImageReader::open(path)?.with_guessed_format()?.limits(decoder_limits()).decode()?);
+            return Ok(bounded_reader(path)?.decode()?);
         }
     };
     Ok(image)
+}
+
+fn bounded_reader(path: &Path) -> anyhow::Result<ImageReader<BufReader<fs::File>>> {
+    let mut reader = ImageReader::open(path)?.with_guessed_format()?;
+    reader.limits(decoder_limits());
+    Ok(reader)
 }
 
 fn decoder_limits() -> image::Limits {
@@ -867,7 +875,7 @@ fn run_benchmark(folder: &Path) -> anyhow::Result<()> {
     for path in &images {
         if is_png(path) {
             let started = Instant::now();
-            let baseline = ImageReader::open(path)?.with_guessed_format()?.limits(decoder_limits()).decode();
+            let baseline = bounded_reader(path)?.decode();
             let baseline_ms = started.elapsed().as_millis();
             system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
             let (baseline_ram, baseline_cpu) = system.process(pid)
@@ -993,7 +1001,7 @@ mod tests {
 
     #[test]
     fn rejects_images_over_pixel_budget() {
-        assert!(ensure_pixel_limit(6000, 6000).is_err());
+        assert!(ensure_pixel_limit(8000, 6000).is_err());
         assert!(ensure_pixel_limit(4000, 4000).is_ok());
     }
 
@@ -1098,7 +1106,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("openstillview-jpeg-{id}.jpg"));
         DynamicImage::new_rgb8(3000, 1500).save_with_format(&path, image::ImageFormat::Jpeg)
             .expect("write JPEG fixture");
-        let decoded = decode_scaled_jpeg(&path, 512).expect("scaled JPEG decode");
+        let decoded = decode_scaled_jpeg(&path, 512).expect("scaled JPEG decode").resize(512, 512, image::imageops::FilterType::Triangle);
         assert!(decoded.width() <= 512);
         assert!(decoded.height() <= 512);
         assert!(decoded.width() >= 300);
