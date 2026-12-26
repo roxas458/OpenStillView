@@ -201,9 +201,7 @@ impl OpenStillView {
                         self.last_gif_tick = Instant::now();
                         self.current_path = Some(path.clone());
                         self.zoom = 1.0;
-                        if !images.is_empty() {
-                            self.folder_images = images.into_iter().map(|path| GalleryItem { path, requested: false }).collect();
-                        }
+                        self.folder_images.clear();
                         self.status = path.display().to_string();
                     }
                     Ok(_) => self.status = "Image contains no displayable frames".into(),
