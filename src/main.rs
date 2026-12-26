@@ -640,7 +640,12 @@ fn decode_png_streaming(path: &Path, target_dimension: u32) -> anyhow::Result<Dy
         let scale = (target_dimension as f64 / width.max(height) as f64).min(1.0);
         let out_width = ((width as f64 * scale).ceil() as u32).max(1);
         let out_height = ((height as f64 * scale).ceil() as u32).max(1);
-        let mut output = vec![0u8; out_width as usize * out_height as usize * 4];
+        let output_len = (out_width as usize).checked_mul(out_height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| anyhow::anyhow!("Adam7 PNG output dimensions overflow"))?;
+        anyhow::ensure!(buffer_size.saturating_add(output_len) <= MAX_DECODE_ALLOCATION as usize,
+            "Adam7 PNG source and display buffers exceed the combined memory budget");
+        let mut output = vec![0u8; output_len];
         for y_out in 0..out_height {
             let y_src = ((y_out as f64 / scale).floor() as u32).min(height - 1) as usize;
             for x_out in 0..out_width {
@@ -708,6 +713,9 @@ fn decode_png_streaming(path: &Path, target_dimension: u32) -> anyhow::Result<Dy
         output_y += 1;
         if output_y >= out_height { break; }
     }
+    // Consume remaining chunks and verify the stream even when downsampling
+    // means the last output row was reached before the source image ended.
+    reader.finish()?;
     anyhow::ensure!(output_y == out_height,
         "PNG decoder ended before all output rows were produced ({output_y}/{out_height})");
     let image = image::RgbaImage::from_raw(out_width, out_height, output)
@@ -1007,6 +1015,7 @@ mod tests {
         let mut writer = encoder.write_header().expect("write PNG header");
         let pixels = vec![127u8; 1600 * 800 * 4];
         writer.write_image_data(&pixels).expect("write PNG pixels");
+        drop(writer);
         let image = decode_png_streaming(&path, 400).expect("stream PNG");
         assert_eq!((image.width(), image.height()), (400, 200));
         fs::remove_file(path).expect("remove PNG fixture");
