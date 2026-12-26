@@ -605,9 +605,7 @@ fn decode_png_streaming(path: &Path, target_dimension: u32) -> anyhow::Result<Dy
     let mut decoder = PngDecoder::new(file);
     decoder.set_transformations(Transformations::EXPAND | Transformations::STRIP_16 | Transformations::ALPHA);
     decoder.set_limits(png::Limits {
-        bytes: Some(MAX_DECODE_ALLOCATION as usize),
-        max_image_width: MAX_SOURCE_PIXELS.min(u32::MAX as u64) as u32,
-        max_image_height: MAX_SOURCE_PIXELS.min(u32::MAX as u64) as u32,
+        bytes: MAX_DECODE_ALLOCATION as usize,
     });
     let mut reader = decoder.read_info()?;
     let width = reader.info().width;
@@ -880,6 +878,30 @@ mod tests {
         let image = DynamicImage::new_rgba8(5000, 2500);
         let result = downsample_for_display(image);
         assert_eq!((result.width(), result.height()), (4096, 2048));
+    }
+
+    #[test]
+    fn streams_png_rows_into_small_output_buffer() {
+        let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("openstillview-png-{id}.png"));
+        let file = fs::File::create(&path).expect("create PNG fixture");
+        let mut encoder = png::Encoder::new(file, 1600, 800);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().expect("write PNG header");
+        let row = vec![127u8; 1600 * 4];
+        for _ in 0..800 {
+            writer.write_image_data(&row).expect("write PNG row");
+        }
+        writer.finish().expect("finish PNG fixture");
+        let image = decode_png_streaming(&path, 400).expect("stream PNG");
+        assert_eq!((image.width(), image.height()), (400, 200));
+        fs::remove_file(path).expect("remove PNG fixture");
+    }
+
+    #[test]
+    fn streaming_png_decoder_rejects_excessive_dimensions_before_pixel_output() {
+        assert!(ensure_pixel_limit(10_000, 10_000).is_err());
     }
 
     #[test]
