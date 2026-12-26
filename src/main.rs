@@ -603,7 +603,7 @@ fn is_png(path: &Path) -> bool {
 fn decode_png_streaming(path: &Path, target_dimension: u32) -> anyhow::Result<DynamicImage> {
     let file = BufReader::new(fs::File::open(path)?);
     let mut decoder = PngDecoder::new(file);
-    decoder.set_transformations(Transformations::EXPAND | Transformations::STRIP_16 | Transformations::ALPHA);
+    decoder.set_transformations(Transformations::EXPAND | Transformations::STRIP_16);
     decoder.set_limits(png::Limits {
         bytes: MAX_DECODE_ALLOCATION as usize,
     });
@@ -612,8 +612,15 @@ fn decode_png_streaming(path: &Path, target_dimension: u32) -> anyhow::Result<Dy
     let height = reader.info().height;
     ensure_pixel_limit(width, height)?;
     let (color_type, bit_depth) = reader.output_color_type();
-    anyhow::ensure!(color_type == ColorType::Rgba && bit_depth == BitDepth::Eight,
-        "PNG decoder did not produce RGBA8 output");
+    anyhow::ensure!(bit_depth == BitDepth::Eight && color_type != ColorType::Indexed,
+        "PNG decoder did not expand the source color format"); 
+    let channels = match color_type {
+        ColorType::Grayscale => 1usize,
+        ColorType::Rgb => 3,
+        ColorType::GrayscaleAlpha => 2,
+        ColorType::Rgba => 4,
+        ColorType::Indexed => anyhow::bail!("Indexed PNG data was not expanded"),
+    };
     let largest = width.max(height);
     let scale = (target_dimension as f64 / largest as f64).min(1.0);
     let out_width = ((width as f64 * scale).ceil() as u32).max(1);
@@ -631,14 +638,21 @@ fn decode_png_streaming(path: &Path, target_dimension: u32) -> anyhow::Result<Dy
             continue;
         }
         let row_data = row.data();
-        let expected = width as usize * 4;
-        anyhow::ensure!(row_data.len() >= expected, "PNG decoder returned a truncated RGBA row");
+        let expected = width as usize * channels;
+        anyhow::ensure!(row_data.len() >= expected, "PNG decoder returned a truncated pixel row");
         let target_row = output_y as usize * out_width as usize * 4;
         for x_out in 0..out_width {
             let x_src = ((x_out as f64 / scale).floor() as u32).min(width - 1) as usize;
-            let source = x_src * 4;
+            let source = x_src * channels;
             let target = target_row + x_out as usize * 4;
-            output[target..target + 4].copy_from_slice(&row_data[source..source + 4]);
+            let (red, green, blue, alpha) = match color_type {
+                ColorType::Grayscale => (row_data[source], row_data[source], row_data[source], 255),
+                ColorType::Rgb => (row_data[source], row_data[source + 1], row_data[source + 2], 255),
+                ColorType::GrayscaleAlpha => (row_data[source], row_data[source], row_data[source], row_data[source + 1]),
+                ColorType::Rgba => (row_data[source], row_data[source + 1], row_data[source + 2], row_data[source + 3]),
+                ColorType::Indexed => unreachable!("indexed output rejected above"),
+            };
+            output[target..target + 4].copy_from_slice(&[red, green, blue, alpha]);
         }
         output_y += 1;
         if output_y >= out_height { break; }
