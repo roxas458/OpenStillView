@@ -1,0 +1,13 @@
+[package]
+name = "openstillview"
+version = "0.1.0"
+edition = "2021"
+description = "A lightweight, fast, and open-source image viewer for Windows."
+license = "MIT"
+repository = "https://github.com/roxas458/OpenStillView"
+
+[dependencies]
+anyhow = "1.0"
+eframe = "0.31"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
+rfd = "0.15"
