@@ -964,6 +964,20 @@ mod tests {
     }
 
     #[test]
+    fn scaled_jpeg_decoder_returns_bounded_display_dimensions() {
+        let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("openstillview-jpeg-{id}.jpg"));
+        DynamicImage::new_rgb8(3000, 1500).save_with_format(&path, image::ImageFormat::Jpeg)
+            .expect("write JPEG fixture");
+        let decoded = decode_scaled_jpeg(&path, 512).expect("scaled JPEG decode");
+        assert!(decoded.width() <= 512);
+        assert!(decoded.height() <= 512);
+        assert_eq!(decoded.width(), 512);
+        assert_eq!(decoded.height(), 256);
+        fs::remove_file(path).expect("remove JPEG fixture");
+    }
+
+    #[test]
     fn enumerates_large_folders_without_decoding_files() {
         let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
         let folder = std::env::temp_dir().join(format!("openstillview-stress-{}-{id}", std::process::id()));
