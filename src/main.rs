@@ -44,7 +44,7 @@ enum Work {
     ScanFolder { id: u64, path: PathBuf },
 }
 enum WorkResult {
-    Opened { id: u64, path: PathBuf, animated: bool, result: anyhow::Result<(Vec<egui::ColorImage>, [usize; 2])> },
+    Opened { id: u64, path: PathBuf, animated: bool, result: anyhow::Result<(Vec<egui::ColorImage>, [usize; 2], Vec<Duration>)> },
     Thumbnail { path: PathBuf, result: anyhow::Result<egui::ColorImage> },
     FolderScanned { id: u64, path: PathBuf, images: Vec<PathBuf> },
 }
@@ -180,7 +180,7 @@ impl OpenStillView {
         while let Ok(message) = self.worker_rx.try_recv() {
             match message {
                 WorkResult::Opened { id, path, animated, result } if id == self.active_request => match result {
-                    Ok((frames, size)) if !frames.is_empty() => {
+                    Ok((frames, size, delays)) if !frames.is_empty() => {
                         let texture = ctx.load_texture("main-image", frames[0].clone(), egui::TextureOptions::LINEAR);
                         self.texture = Some(texture.clone());
                         self.image_size = Some(size);
@@ -205,6 +205,7 @@ impl OpenStillView {
                             }
                         }
                         self.gif_frames = frames;
+                        self.gif_delays = delays;
                         self.gif_index = 0;
                         self.last_gif_tick = Instant::now();
                         self.current_path = Some(path.clone());
@@ -256,14 +257,15 @@ impl OpenStillView {
 
     fn tick_gif(&mut self, ctx: &egui::Context) {
         if self.gif_frames.len() <= 1 { return; }
-        if self.last_gif_tick.elapsed() >= Duration::from_millis(100) {
+        let delay = self.gif_delays.get(self.gif_index).copied().unwrap_or(Duration::from_millis(100)).max(Duration::from_millis(20));
+        if self.last_gif_tick.elapsed() >= delay {
             self.gif_index = (self.gif_index + 1) % self.gif_frames.len();
             if let (Some(texture), Some(frame)) = (&mut self.texture, self.gif_frames.get(self.gif_index)) {
                 texture.set(frame.clone(), egui::TextureOptions::LINEAR);
             }
             self.last_gif_tick = Instant::now();
         }
-        ctx.request_repaint_after(Duration::from_millis(50));
+        ctx.request_repaint_after(delay);
     }
 }
 
@@ -441,16 +443,20 @@ fn load_image_frames(path: &Path, rotation: u16) -> anyhow::Result<(Vec<egui::Co
         let display = downsample_for_display(rotated);
         let rgba = display.to_rgba8();
         let size = [rgba.width() as usize, rgba.height() as usize];
-        return Ok((vec![egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())], original_size));
+        return Ok((vec![egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())], original_size, vec![Duration::from_secs(1)]));
     }
 
     let decoder = image::codecs::gif::GifDecoder::new(BufReader::new(fs::File::open(path)?))?;
     let mut output = Vec::new();
     let mut total_pixels = 0usize;
     let mut dimensions = [0usize;2];
+    let mut delays = Vec::new();
     for frame in decoder.into_frames() {
         if output.len() >= MAX_GIF_FRAMES { break; }
         let frame = frame?;
+        let (numerator, denominator) = frame.delay().numer_denom_ms();
+        let delay_ms = numerator as u64 / denominator.max(1) as u64;
+        delays.push(Duration::from_millis(delay_ms.max(20)));
         let image = rotate_image(DynamicImage::ImageRgba8(frame.into_buffer()), rotation).to_rgba8();
         let size = [image.width() as usize, image.height() as usize];
         let pixels = size[0].saturating_mul(size[1]);
@@ -459,7 +465,7 @@ fn load_image_frames(path: &Path, rotation: u16) -> anyhow::Result<(Vec<egui::Co
         dimensions = size;
         output.push(egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()));
     }
-    Ok((output, dimensions))
+    Ok((output, dimensions, delays))
 }
 
 fn ensure_pixel_limit(width: u32, height: u32) -> anyhow::Result<()> {
