@@ -38,10 +38,12 @@ impl Default for Settings {
 enum Work {
     Open { id: u64, path: PathBuf, rotation: u16 },
     Thumbnail { path: PathBuf },
+    ScanFolder { id: u64, path: PathBuf },
 }
 enum WorkResult {
     Opened { id: u64, path: PathBuf, images: Vec<PathBuf>, animated: bool, result: anyhow::Result<(Vec<egui::ColorImage>, [usize; 2])> },
     Thumbnail { path: PathBuf, result: anyhow::Result<egui::ColorImage> },
+    FolderScanned { id: u64, path: PathBuf, images: Vec<PathBuf> },
 }
 
 struct CachedImage {
@@ -116,6 +118,9 @@ impl OpenStillView {
     fn open_image(&mut self, path: PathBuf) {
         let cache_key = (path.clone(), self.rotation);
         if let Some(cached) = self.image_cache.get(&cache_key) {
+            let id = self.next_request;
+            self.next_request = self.next_request.wrapping_add(1).max(1);
+            self.active_request = id;
             self.texture = Some(cached.texture.clone());
             self.image_size = Some(cached.size);
             self.current_path = Some(path.clone());
@@ -123,6 +128,7 @@ impl OpenStillView {
             self.gif_index = 0;
             self.zoom = 1.0;
             self.status = path.display().to_string();
+            let _ = self.worker_tx.send(Work::ScanFolder { id, path: path.clone() });
             self.image_lru.retain(|key| key != &cache_key);
             self.image_lru.push_back(cache_key);
             return;
@@ -202,6 +208,10 @@ impl OpenStillView {
                     Err(error) => self.status = format!("Unable to decode image: {error:#}"),
                 },
                 WorkResult::Opened { .. } => {}
+                WorkResult::FolderScanned { id, path, images } if id == self.active_request && self.current_path.as_ref() == Some(&path) => {
+                    self.folder_images = images.into_iter().map(|path| GalleryItem { path, requested: false }).collect();
+                }
+                WorkResult::FolderScanned { .. } => {}
                 WorkResult::Thumbnail { path, result } => {
                     if let Some(item) = self.folder_images.iter_mut().find(|item| item.path == path) {
                         item.requested = true;
@@ -378,6 +388,10 @@ fn start_worker(ctx: egui::Context) -> (Sender<Work>, Receiver<WorkResult>) {
                 Work::Thumbnail { path } => {
                     let result = load_thumbnail(&path);
                     WorkResult::Thumbnail { path, result }
+                }
+                Work::ScanFolder { id, path } => {
+                    let images = find_images(path.parent().unwrap_or(Path::new(".")));
+                    WorkResult::FolderScanned { id, path, images }
                 }
             };
             if result_tx.send(result).is_err() { break; }
