@@ -201,7 +201,9 @@ impl OpenStillView {
                         self.last_gif_tick = Instant::now();
                         self.current_path = Some(path.clone());
                         self.zoom = 1.0;
-                        self.folder_images = images.into_iter().map(|path| GalleryItem { path, requested: false }).collect();
+                        if !images.is_empty() {
+                            self.folder_images = images.into_iter().map(|path| GalleryItem { path, requested: false }).collect();
+                        }
                         self.status = path.display().to_string();
                     }
                     Ok(_) => self.status = "Image contains no displayable frames".into(),
@@ -377,25 +379,31 @@ fn start_worker(ctx: egui::Context) -> (Sender<Work>, Receiver<WorkResult>) {
     let (result_tx, result_rx) = mpsc::channel::<WorkResult>();
     thread::Builder::new().name("openstillview-decoder".into()).spawn(move || {
         while let Ok(work) = work_rx.recv() {
-            let result = match work {
+            match work {
                 Work::Open { id, path, rotation } => {
-                    let images = find_images(path.parent().unwrap_or(Path::new(".")));
                     let animated = path.extension().and_then(|e| e.to_str())
                         .is_some_and(|e| e.eq_ignore_ascii_case("gif"));
                     let result = load_image_frames(&path, rotation);
-                    WorkResult::Opened { id, path, images, animated, result }
+                    if result_tx.send(WorkResult::Opened {
+                        id, path: path.clone(), images: Vec::new(), animated, result
+                    }).is_err() { break; }
+                    ctx.request_repaint();
+
+                    let images = find_images(path.parent().unwrap_or(Path::new(".")));
+                    if result_tx.send(WorkResult::FolderScanned { id, path, images }).is_err() { break; }
+                    ctx.request_repaint();
                 }
                 Work::Thumbnail { path } => {
                     let result = load_thumbnail(&path);
-                    WorkResult::Thumbnail { path, result }
+                    if result_tx.send(WorkResult::Thumbnail { path, result }).is_err() { break; }
+                    ctx.request_repaint();
                 }
                 Work::ScanFolder { id, path } => {
                     let images = find_images(path.parent().unwrap_or(Path::new(".")));
-                    WorkResult::FolderScanned { id, path, images }
+                    if result_tx.send(WorkResult::FolderScanned { id, path, images }).is_err() { break; }
+                    ctx.request_repaint();
                 }
-            };
-            if result_tx.send(result).is_err() { break; }
-            ctx.request_repaint();
+            }
         }
     }).expect("failed to start image worker");
     (work_tx, result_rx)
