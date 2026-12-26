@@ -14,6 +14,7 @@ use eframe::egui;
 use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageReader, GrayImage, RgbImage};
 use exif::{In, Tag};
 use jpeg_decoder::PixelFormat;
+use png::{BitDepth, ColorType, Decoder as PngDecoder, Transformations};
 use serde::{Deserialize, Serialize};
 use sysinfo::{Pid, ProcessesToUpdate, System};
 
@@ -539,6 +540,8 @@ fn load_thumbnail(path: &Path) -> anyhow::Result<egui::ColorImage> {
     ensure_pixel_limit(width, height)?;
     let image = if is_jpeg(path) {
         decode_scaled_jpeg(path, THUMBNAIL_SIZE)?
+    } else if is_png(path) {
+        decode_png_streaming(path, THUMBNAIL_SIZE)?
     } else {
         ImageReader::open(path)?.with_guessed_format()?.limits(decoder_limits()).decode()?
     };
@@ -555,6 +558,8 @@ fn load_image_frames(path: &Path, rotation: u16) -> anyhow::Result<(Vec<egui::Co
         ensure_pixel_limit(width, height)?;
         let decoded = if is_jpeg(path) {
             decode_scaled_jpeg(path, MAX_DISPLAY_DIMENSION)?
+        } else if is_png(path) {
+            decode_png_streaming(path, MAX_DISPLAY_DIMENSION)?
         } else {
             ImageReader::open(path)?.with_guessed_format()?.limits(decoder_limits()).decode()?
         };
@@ -588,6 +593,63 @@ fn load_image_frames(path: &Path, rotation: u16) -> anyhow::Result<(Vec<egui::Co
         output.push(egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()));
     }
     Ok((output, dimensions, delays))
+}
+
+fn is_png(path: &Path) -> bool {
+    path.extension().and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+}
+
+fn decode_png_streaming(path: &Path, target_dimension: u32) -> anyhow::Result<DynamicImage> {
+    let file = BufReader::new(fs::File::open(path)?);
+    let mut decoder = PngDecoder::new(file);
+    decoder.set_transformations(Transformations::EXPAND | Transformations::STRIP_16 | Transformations::ALPHA);
+    decoder.set_limits(png::Limits {
+        bytes: Some(MAX_DECODE_ALLOCATION as usize),
+        max_image_width: MAX_SOURCE_PIXELS.min(u32::MAX as u64) as u32,
+        max_image_height: MAX_SOURCE_PIXELS.min(u32::MAX as u64) as u32,
+    });
+    let mut reader = decoder.read_info()?;
+    let width = reader.info().width;
+    let height = reader.info().height;
+    ensure_pixel_limit(width, height)?;
+    let (color_type, bit_depth) = reader.output_color_type();
+    anyhow::ensure!(color_type == ColorType::Rgba && bit_depth == BitDepth::Eight,
+        "PNG decoder did not produce RGBA8 output");
+    let largest = width.max(height);
+    let scale = (target_dimension as f64 / largest as f64).min(1.0);
+    let out_width = ((width as f64 * scale).ceil() as u32).max(1);
+    let out_height = ((height as f64 * scale).ceil() as u32).max(1);
+    let out_len = (out_width as usize).checked_mul(out_height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| anyhow::anyhow!("PNG output dimensions overflow"))?;
+    anyhow::ensure!(out_len as u64 <= MAX_DECODE_ALLOCATION,
+        "PNG display buffer exceeds the configured memory budget");
+    let mut output = vec![0u8; out_len];
+    let mut output_y = 0u32;
+    while let Some(row) = reader.next_row()? {
+        let y = row.index() as u32;
+        if y >= height || y != ((output_y as f64 / scale).floor() as u32).min(height - 1) {
+            continue;
+        }
+        let row_data = row.data();
+        let expected = width as usize * 4;
+        anyhow::ensure!(row_data.len() >= expected, "PNG decoder returned a truncated RGBA row");
+        let target_row = output_y as usize * out_width as usize * 4;
+        for x_out in 0..out_width {
+            let x_src = ((x_out as f64 / scale).floor() as u32).min(width - 1) as usize;
+            let source = x_src * 4;
+            let target = target_row + x_out as usize * 4;
+            output[target..target + 4].copy_from_slice(&row_data[source..source + 4]);
+        }
+        output_y += 1;
+        if output_y >= out_height { break; }
+    }
+    anyhow::ensure!(output_y == out_height,
+        "PNG decoder ended before all output rows were produced ({output_y}/{out_height})");
+    let image = image::RgbaImage::from_raw(out_width, out_height, output)
+        .ok_or_else(|| anyhow::anyhow!("Invalid streamed PNG output buffer"))?;
+    Ok(DynamicImage::ImageRgba8(image))
 }
 
 fn is_jpeg(path: &Path) -> bool {
