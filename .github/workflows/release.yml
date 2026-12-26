@@ -42,5 +42,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          gh release create v0.1.0 dist/OpenStillView-0.1.0-Setup-x64.exe dist/OpenStillView-0.1.0-Portable-x64.zip --target "${{ github.sha }}" --title "OpenStillView 0.1.0" --notes "First stable Windows x64 release. Installer and portable ZIP."
+          gh release edit v0.1.0 --title "OpenStillView 0.1.0 — First Stable Release" --notes-file RELEASE_NOTES.md
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
