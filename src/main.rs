@@ -638,3 +638,38 @@ fn main() -> eframe::Result<()> {
     };
     eframe::run_native("OpenStillView",options,Box::new(|cc| Ok(Box::new(OpenStillView::new(cc)))))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_ID: AtomicU64 = AtomicU64::new(1);
+
+    #[test]
+    fn rejects_images_over_pixel_budget() {
+        assert!(ensure_pixel_limit(6000, 6000).is_err());
+        assert!(ensure_pixel_limit(4000, 4000).is_ok());
+    }
+
+    #[test]
+    fn downscales_large_display_images_without_changing_aspect_ratio() {
+        let image = DynamicImage::new_rgba8(5000, 2500);
+        let result = downsample_for_display(image);
+        assert_eq!(result.dimensions(), (4096, 2048));
+    }
+
+    #[test]
+    fn enumerates_large_folders_without_decoding_files() {
+        let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+        let folder = std::env::temp_dir().join(format!("openstillview-stress-{}-{id}", std::process::id()));
+        fs::create_dir_all(&folder).expect("create stress directory");
+        for index in 0..1500 {
+            fs::write(folder.join(format!("image-{index:04}.jpg")), []).expect("create fixture");
+        }
+        let images = find_images(&folder);
+        assert_eq!(images.len(), 1500);
+        assert!(images.windows(2).all(|pair| pair[0] <= pair[1]));
+        fs::remove_dir_all(folder).expect("remove stress directory");
+    }
+}
