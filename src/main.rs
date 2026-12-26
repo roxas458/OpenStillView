@@ -46,7 +46,7 @@ enum Work {
     Prefetch { request_id: u64, path: PathBuf, rotation: u16 },
 }
 enum WorkResult {
-    Opened { id: u64, path: PathBuf, animated: bool, result: anyhow::Result<(Vec<egui::ColorImage>, [usize; 2], Vec<Duration>)> },
+    Opened { id: u64, path: PathBuf, animated: bool, decode_ms: u128, result: anyhow::Result<(Vec<egui::ColorImage>, [usize; 2], Vec<Duration>)> },
     Thumbnail { path: PathBuf, result: anyhow::Result<egui::ColorImage> },
     FolderScanned { id: u64, path: PathBuf, images: Vec<PathBuf> },
     DirectoryScanned { id: u64, folder: PathBuf, images: Vec<PathBuf> },
@@ -187,7 +187,7 @@ impl OpenStillView {
     fn receive_worker_results(&mut self, ctx: &egui::Context) {
         while let Ok(message) = self.worker_rx.try_recv() {
             match message {
-                WorkResult::Opened { id, path, animated, result } if id == self.active_request => match result {
+                WorkResult::Opened { id, path, animated, decode_ms, result } if id == self.active_request => match result {
                     Ok((frames, size, delays)) if !frames.is_empty() => {
                         let texture = ctx.load_texture("main-image", frames[0].clone(), egui::TextureOptions::LINEAR);
                         self.texture = Some(texture.clone());
@@ -220,7 +220,7 @@ impl OpenStillView {
                         self.current_path = Some(path.clone());
                         self.zoom = 1.0;
                         self.folder_images.clear();
-                        self.status = path.display().to_string();
+                        self.status = format!("{} · decoded in {} ms", path.display(), decode_ms);
                     }
                     Ok(_) => self.status = "Image contains no displayable frames".into(),
                     Err(error) => self.status = format!("Unable to decode image: {error:#}"),
@@ -448,10 +448,12 @@ fn start_worker(ctx: egui::Context, epoch: Arc<AtomicU64>) -> (Sender<Work>, Rec
                 Work::Open { id, path, rotation } => {
                     let animated = path.extension().and_then(|e| e.to_str())
                         .is_some_and(|e| e.eq_ignore_ascii_case("gif"));
+                    let started = Instant::now();
                     let result = load_image_frames(&path, rotation);
+                    let decode_ms = started.elapsed().as_millis();
                     if id != epoch.load(Ordering::Relaxed) { continue; }
                     if result_tx.send(WorkResult::Opened {
-                        id, path: path.clone(), animated, result
+                        id, path: path.clone(), animated, decode_ms, result
                     }).is_err() { break; }
                     ctx.request_repaint();
 
