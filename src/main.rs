@@ -1,3 +1,4 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 use std::{
     collections::{HashMap, VecDeque},
     fs,
@@ -25,7 +26,7 @@ const MIN_ZOOM: f32 = 0.1;
 const MAX_GIF_FRAMES: usize = 40;
 const MAX_GIF_TOTAL_PIXELS: usize = 16_000_000;
 const THUMBNAIL_CACHE_LIMIT: usize = 128;
-const IMAGE_CACHE_LIMIT_BYTES: usize = 96 * 1024 * 1024;
+const IMAGE_CACHE_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SOURCE_PIXELS: u64 = 40_000_000;
 const MAX_DISPLAY_DIMENSION: u32 = 4096;
 const MAX_DECODE_ALLOCATION: u64 = 192 * 1024 * 1024;
@@ -223,8 +224,9 @@ impl OpenStillView {
         while let Ok(message) = self.worker_rx.try_recv() {
             match message {
                 WorkResult::Opened { id, path, animated, decode_ms, result } if id == self.active_request => match result {
-                    Ok((frames, size, delays)) if !frames.is_empty() => {
-                        let texture = ctx.load_texture("main-image", frames[0].clone(), egui::TextureOptions::LINEAR);
+                    Ok((mut frames, size, delays)) if !frames.is_empty() => {
+                        let first = if animated { frames[0].clone() } else { frames.remove(0) };
+                        let texture = ctx.load_texture("main-image", first, egui::TextureOptions::LINEAR);
                         self.texture = Some(texture.clone());
                         self.image_size = Some(size);
                         if !animated {
@@ -248,7 +250,7 @@ impl OpenStillView {
                                 }
                             }
                         }
-                        self.gif_frames = frames;
+                        self.gif_frames = if animated { frames } else { Vec::new() };
                         self.gif_delays = delays;
                         self.gif_index = 0;
                         self.last_gif_tick = Instant::now();
@@ -312,6 +314,7 @@ impl OpenStillView {
                             while self.thumbnail_lru.len() > THUMBNAIL_CACHE_LIMIT {
                                 if let Some(oldest) = self.thumbnail_lru.pop_front() {
                                     self.thumbnail_cache.remove(&oldest);
+                                    if let Some(item) = self.folder_images.iter_mut().find(|item| item.path == oldest) { item.requested = false; }
                                 }
                             }
                         }
@@ -333,13 +336,15 @@ impl OpenStillView {
     }
 
     fn request_visible_thumbnails(&mut self, visible: &[usize]) {
-        for &index in visible.iter().take(3) {
+        let mut queued = 0;
+        for &index in visible {
+            if queued >= 3 { break; }
             if let Some(item) = self.folder_images.get_mut(index) {
                 if !self.thumbnail_cache.contains_key(&item.path) && !item.requested {
                     item.requested = true;
                     if let Err(TrySendError::Full(_)) = self.worker_tx.try_send(Work::Thumbnail { path: item.path.clone() }) {
                         item.requested = false;
-                    }
+                    } else { queued += 1; }
                 }
             }
         }
@@ -368,6 +373,7 @@ impl eframe::App for OpenStillView {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.receive_worker_results(ctx);
         self.runtime_metrics.refresh();
+        ctx.request_repaint_after(Duration::from_secs(2));
         self.tick_gif(ctx);
 
         if ctx.input(|i| i.key_pressed(egui::Key::O) && i.modifiers.ctrl) { self.open_dialog(); }
@@ -388,8 +394,8 @@ impl eframe::App for OpenStillView {
                 ui.separator();
                 if ui.button("◀").clicked() { self.move_image(-1); }
                 if ui.button("▶").clicked() { self.move_image(1); }
-                if ui.button("Rotate ↶").clicked() { self.rotate(false); }
-                if ui.button("Rotate ↷").clicked() { self.rotate(true); }
+                if ui.button("Rotate left").clicked() { self.rotate(false); }
+                if ui.button("Rotate right").clicked() { self.rotate(true); }
                 ui.separator();
                 if ui.button("−").clicked() { self.zoom = (self.zoom / 1.15).max(MIN_ZOOM); }
                 ui.label(format!("{:.0}%", self.zoom * 100.0));
@@ -406,7 +412,7 @@ impl eframe::App for OpenStillView {
                 ui.separator();
                 ui.label(format!("Cache {:.1} MiB · RAM {:.0} MiB · CPU {:.1}%", self.image_cache_bytes as f32 / 1_048_576.0, self.runtime_metrics.memory_bytes as f64 / 1_048_576.0, self.runtime_metrics.cpu_percent));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(if self.dark_mode { "☀ Light" } else { "☾ Dark" }).clicked() {
+                    if ui.button(if self.dark_mode { "Light" } else { "Dark" }).clicked() {
                         self.dark_mode = !self.dark_mode;
                         ctx.set_visuals(if self.dark_mode { egui::Visuals::dark() } else { egui::Visuals::light() });
                         self.save_settings();
@@ -421,34 +427,36 @@ impl eframe::App for OpenStillView {
 
         if self.show_sidebar && !self.folder_images.is_empty() {
             let mut visible = Vec::new();
-            let rows: Vec<(usize, PathBuf, Option<egui::TextureHandle>)> = self.folder_images.iter().enumerate()
-                .map(|(i,item)| (i,item.path.clone(),self.thumbnail_cache.get(&item.path).cloned())).collect();
+            let row_count = self.folder_images.len();
+            let mut selected_path = None;
             let current = self.current_path.clone();
             egui::SidePanel::left("thumbnail_sidebar").resizable(true).default_width(160.0)
                 .width_range(112.0..=260.0).show(ctx, |ui| {
                     ui.heading("This folder");
-                    ui.label(format!("{} images", rows.len()));
+                    ui.label(format!("{} images", row_count));
                     ui.separator();
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        for (index,path,thumbnail) in &rows {
+                    egui::ScrollArea::vertical().show_rows(ui, 64.0, row_count, |ui, range| {
+                        for index in range {
+                            let path = &self.folder_images[index].path;
+                            let thumbnail = self.thumbnail_cache.get(path);
                             let selected = current.as_ref() == Some(path);
                             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("Image");
                             let response = ui.horizontal(|ui| {
                                 if let Some(texture) = thumbnail {
                                     if ui.add(egui::ImageButton::new(egui::Image::new(texture).fit_to_exact_size(egui::vec2(56.0,56.0)))).clicked() {
-                                        self.open_image(path.clone());
+                                        selected_path = Some(path.clone());
                                     }
                                 } else {
                                     ui.allocate_exact_size(egui::vec2(56.0,56.0), egui::Sense::hover());
                                 }
-                                if ui.selectable_label(selected,name).clicked() { self.open_image(path.clone()); }
+                                if ui.selectable_label(selected,name).clicked() { selected_path = Some(path.clone()); }
                             });
-                            if ui.is_rect_visible(response.response.rect) { visible.push(*index); }
+                            if ui.is_rect_visible(response.response.rect) { visible.push(index); }
                             ui.separator();
                         }
                     });
                 });
-            self.request_visible_thumbnails(&visible);
+            if let Some(path) = selected_path { self.open_image(path); } else { self.request_visible_thumbnails(&visible); }
         }
 
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -740,7 +748,10 @@ fn decode_scaled_jpeg(path: &Path, target_dimension: u32) -> anyhow::Result<Dyna
     let pixel_format = original.pixel_format;
     let requested = target_dimension.min(u16::MAX as u32).max(1) as u16;
     let (width, height) = if original.width > requested || original.height > requested {
-        decoder.scale(requested, requested)?
+        { let longest = u32::from(original.width.max(original.height));
+        let w = (u32::from(original.width) * u32::from(requested) / longest).max(1) as u16;
+        let h = (u32::from(original.height) * u32::from(requested) / longest).max(1) as u16;
+        decoder.scale(w, h)? }
     } else {
         (original.width, original.height)
     };
