@@ -2,13 +2,17 @@
 
 A lightweight, fast, and open-source image viewer for Windows, written in Rust.
 
-## Performance design
+## Performance architecture
 
-- Image decoding runs on a dedicated background worker so the UI stays responsive.
-- Thumbnails are generated only for visible gallery rows, in small batches.
-- GIF decoding is bounded to 40 frames and 16 million aggregate frame pixels to avoid unbounded memory growth.
-- No recursive folder indexing, background scanning, telemetry, or network activity.
-- Settings are stored locally in the user's configuration directory.
+- Image decoding and folder enumeration run on a dedicated worker thread.
+- The UI thread only uploads ready image data to egui textures and draws the interface.
+- Recently opened static images are retained in a bounded texture cache (up to 96 MiB).
+- Thumbnail textures use an LRU cache capped at 128 entries.
+- Thumbnails are decoded on demand for visible gallery rows, in small batches.
+- Animated GIF decoding is bounded to 40 frames and 16 million aggregate frame pixels.
+- No recursive indexing, telemetry, network activity, or background folder watcher.
+
+Cache limits are safeguards, not guarantees of a fixed total process memory footprint. GPU driver allocations and decoder working memory are additional.
 
 ## Features
 
