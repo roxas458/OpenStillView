@@ -41,7 +41,7 @@ enum Work {
     ScanFolder { id: u64, path: PathBuf },
 }
 enum WorkResult {
-    Opened { id: u64, path: PathBuf, images: Vec<PathBuf>, animated: bool, result: anyhow::Result<(Vec<egui::ColorImage>, [usize; 2])> },
+    Opened { id: u64, path: PathBuf, animated: bool, result: anyhow::Result<(Vec<egui::ColorImage>, [usize; 2])> },
     Thumbnail { path: PathBuf, result: anyhow::Result<egui::ColorImage> },
     FolderScanned { id: u64, path: PathBuf, images: Vec<PathBuf> },
 }
@@ -171,7 +171,7 @@ impl OpenStillView {
     fn receive_worker_results(&mut self, ctx: &egui::Context) {
         while let Ok(message) = self.worker_rx.try_recv() {
             match message {
-                WorkResult::Opened { id, path, images, animated, result } if id == self.active_request => match result {
+                WorkResult::Opened { id, path, animated, result } if id == self.active_request => match result {
                     Ok((frames, size)) if !frames.is_empty() => {
                         let texture = ctx.load_texture("main-image", frames[0].clone(), egui::TextureOptions::LINEAR);
                         self.texture = Some(texture.clone());
@@ -383,7 +383,7 @@ fn start_worker(ctx: egui::Context) -> (Sender<Work>, Receiver<WorkResult>) {
                         .is_some_and(|e| e.eq_ignore_ascii_case("gif"));
                     let result = load_image_frames(&path, rotation);
                     if result_tx.send(WorkResult::Opened {
-                        id, path: path.clone(), images: Vec::new(), animated, result
+                        id, path: path.clone(), animated, result
                     }).is_err() { break; }
                     ctx.request_repaint();
 
