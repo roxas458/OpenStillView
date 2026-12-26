@@ -5,17 +5,18 @@ A lightweight, fast, and open-source image viewer for Windows, written in Rust.
 ## Decoder optimization and stability
 
 - JPEG decoding uses `jpeg-decoder` native scaled output where supported.
-- PNG decoding uses `png` row iteration and writes only the final downscaled RGBA display buffer, avoiding a full-size RGBA output image for ordinary non-interlaced files.
-- PNG input transformations expand palette/grayscale transparency and normalize 16-bit samples to 8-bit RGBA for the viewer. Adam7 input is handled by the decoder's processed-row API; the decoder may retain interlace working state internally, so the same O(width) memory claim is not made for Adam7 files.
-- PNG decoder working memory is capped at 192 MiB, excluding the caller-owned final display buffer.
-- The streaming path samples rows and columns into the display buffer directly; no intermediate `DynamicImage` resize copy is created for PNG.
+- Non-interlaced PNG files use row iteration and write directly into the final downscaled RGBA buffer.
+- PNG palette transparency and grayscale/RGB transparency are expanded by the decoder; 16-bit samples are reduced to 8-bit for display.
+- Adam7 PNGs use the decoder's complete deinterlaced-frame path to preserve correct pixel placement. This fallback is not row-streamed; source plus display buffers share a 192 MiB budget.
+- Non-interlaced PNG decoding validates the remaining stream after producing the display rows, including trailing chunks and checksums.
+- No intermediate `DynamicImage` resize copy is created for the non-interlaced PNG path.
 
 - JPEG files use the dedicated `jpeg-decoder` backend with native 1/2, 1/4, or 1/8 scaled decoding when the requested display size allows it. A final resize is applied only when needed. This avoids decoding full-resolution JPEG pixels for common large-photo viewing cases.
 - The JPEG backend has a 192 MiB decoded-buffer cap. Uncommon 16-bit grayscale JPEGs fall back to the general image decoder.
 - Other non-JPEG formats still use the general full-frame decoder. Tiled viewing is not implemented.
 
 - Decoder allocation limits are applied before decoding static images and GIF frames.
-- PNG and other non-JPEG formats currently use the bounded `ImageReader` path and still decode full frames before display downsampling.
+- Adam7 PNG uses a bounded full-frame fallback; BMP, TIFF, WebP, and other non-JPEG formats use the general bounded full-frame decoder.
 - Thumbnails remain lazy and are requested only for a small visible batch.
 
 ## Performance and memory safeguards
@@ -68,7 +69,7 @@ The command writes `openstillview-benchmark.csv` into the selected folder. For e
 
 ## Performance tests
 
-Unit tests include decoder allocation-limit checks, image pixel-budget checks, large-image downscaling checks, a generated PNG streaming/downsampling fixture, and a 10,000-file folder-enumeration stress fixture. Tests are added to the source but have not yet been executed. An Adam7 fixture-level regression test remains outstanding.
+Unit tests include decoder allocation-limit checks, image pixel-budget checks, large-image downscaling checks, a generated PNG streaming/downsampling fixture, and a 10,000-file folder-enumeration stress fixture. Tests are added to the source but have not yet been executed. Palette transparency, grayscale-alpha, 16-bit grayscale, and 8,000 × 4,000 pixel-budget tests are included. A dedicated Adam7 fixture-level regression test and Windows runtime measurements remain outstanding. Images above 40 million pixels (including 8,000 × 8,000) are intentionally rejected; 8,000 × 4,000 is within the configured pixel budget.
 
 ## Manual Windows development
 
