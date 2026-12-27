@@ -258,8 +258,7 @@ impl OpenStillView {
     fn save_settings(&self) {
         let settings = Settings { russian: self.settings.russian, dark_mode: self.dark_mode, show_sidebar: self.show_sidebar, last_folder: self.settings.last_folder.clone() };
         if let Some(path) = settings_path() {
-            if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
-            if let Ok(bytes) = serde_json::to_vec_pretty(&settings) { let _ = fs::write(path, bytes); }
+            if let Err(error) = write_settings(&path, &settings) { eprintln!("Unable to save settings: {error:#}"); }
         }
     }
 
@@ -704,6 +703,7 @@ fn is_png(path: &Path) -> bool {
 }
 
 fn decode_png_streaming(path: &Path, target_dimension: u32) -> anyhow::Result<DynamicImage> {
+    anyhow::ensure!(target_dimension > 0, "PNG target dimension must be nonzero");
     let file = BufReader::new(fs::File::open(path)?);
     let mut decoder = PngDecoder::new(file);
     decoder.set_transformations(Transformations::EXPAND | Transformations::STRIP_16);
@@ -734,6 +734,8 @@ fn decode_png_streaming(path: &Path, target_dimension: u32) -> anyhow::Result<Dy
         };
         anyhow::ensure!(info.bit_depth == BitDepth::Eight,
             "Adam7 PNG did not decode to 8-bit samples");
+        anyhow::ensure!(info.width == width && info.height == height, "Unsupported partial Adam7 frame");
+        anyhow::ensure!(info.buffer_size() >= width as usize * height as usize * channels, "Truncated Adam7 frame");
         let scale = (target_dimension as f64 / width.max(height) as f64).min(1.0);
         let out_width = ((width as f64 * scale).ceil() as u32).max(1);
         let out_height = ((height as f64 * scale).ceil() as u32).max(1);
@@ -964,6 +966,23 @@ fn find_images(folder: &Path) -> Vec<PathBuf> {
 fn settings_path() -> Option<PathBuf> {
     ProjectDirs::from("org","OpenStillView","OpenStillView").map(|dirs| dirs.config_dir().join("settings.json"))
 }
+fn write_settings(path: &Path, settings: &Settings) -> anyhow::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
+    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+    let result = (|| -> anyhow::Result<()> {
+        let bytes = serde_json::to_vec_pretty(settings)?;
+        let mut file = fs::File::create(&temporary)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if result.is_err() { let _ = fs::remove_file(&temporary); }
+    result
+}
+
 fn load_settings() -> Settings {
     settings_path().and_then(|path| fs::read(path).ok())
         .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
@@ -1145,6 +1164,21 @@ mod tests {
         assert_eq!(frames.len(), delays.len());
         assert!(frames[0].size[1] <= MAX_DISPLAY_DIMENSION as usize);
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn settings_can_be_replaced_without_leaving_temporary_files() {
+        let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+        let folder = std::env::temp_dir().join(format!("openstillview-settings-{}-{id}", std::process::id()));
+        let path = folder.join("settings.json");
+        let mut settings = Settings::default();
+        write_settings(&path, &settings).unwrap();
+        settings.russian = true;
+        write_settings(&path, &settings).unwrap();
+        let restored: Settings = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(restored.russian);
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
