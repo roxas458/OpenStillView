@@ -193,6 +193,7 @@ impl OpenStillView {
     }
 
     fn open_image(&mut self, path: PathBuf) {
+        let path = if path.is_relative() { std::env::current_dir().map(|dir| dir.join(&path)).unwrap_or(path) } else { path };
         if self.pending_path.as_ref().or(self.current_path.as_ref()) != Some(&path) { self.rotation = 0; }
         self.deferred_work = None;
         let cache_key = (path.clone(), self.rotation);
@@ -956,7 +957,7 @@ fn find_images(folder: &Path) -> Vec<PathBuf> {
         .filter(|path| path.is_file() && path.extension().and_then(|e| e.to_str())
             .is_some_and(|e| EXTENSIONS.contains(&e.to_ascii_lowercase().as_str())))
         .collect();
-    images.sort_by_key(|path| path.file_name().map(|n| n.to_os_string()));
+    images.sort_unstable_by(|a, b| a.file_name().cmp(&b.file_name()));
     images
 }
 
@@ -979,7 +980,7 @@ fn run_benchmark(folder: &Path) -> anyhow::Result<()> {
 
     let mut system = System::new();
     let pid = Pid::from_u32(std::process::id());
-    let mut csv = String::from("file,mode,width,height,decode_ms,process_ram_mib,process_cpu_percent,status\\n");
+    let mut csv = String::from("file,mode,width,height,decode_ms,process_ram_mib,process_cpu_percent,status\n");
     let mut total_ms = 0u128;
     let mut successful = 0usize;
     let mut failed = 0usize;
@@ -988,7 +989,11 @@ fn run_benchmark(folder: &Path) -> anyhow::Result<()> {
     for path in &images {
         if is_png(path) {
             let started = Instant::now();
-            let baseline = bounded_reader(path)?.decode();
+            let baseline = (|| -> anyhow::Result<DynamicImage> {
+                let (width, height) = bounded_reader(path)?.into_dimensions()?;
+                ensure_pixel_limit(width, height)?;
+                Ok(bounded_reader(path)?.decode()?)
+            })();
             let baseline_ms = started.elapsed().as_millis();
             system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
             let (baseline_ram, baseline_cpu) = system.process(pid)
@@ -1071,7 +1076,7 @@ fn run_benchmark(folder: &Path) -> anyhow::Result<()> {
 
     let report = folder.join("openstillview-benchmark.csv");
     fs::write(&report, csv)?;
-    let average = if successful + failed > 0 { total_ms as f64 / (successful + failed) as f64 } else { 0.0 };
+    let average = total_ms as f64 / images.len() as f64;
     println!("OpenStillView benchmark");
     println!("Rows: {} | successful: {} | failed: {}", successful + failed, successful, failed);
     println!("Average measured optimized decode time: {:.1} ms", average);
@@ -1140,6 +1145,20 @@ mod tests {
         assert_eq!(frames.len(), delays.len());
         assert!(frames[0].size[1] <= MAX_DISPLAY_DIMENSION as usize);
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn benchmark_csv_has_header_and_error_rows_for_corrupt_png() {
+        let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+        let folder = std::env::temp_dir().join(format!("openstillview-benchmark-{}-{id}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("broken.png"), b"invalid").unwrap();
+        run_benchmark(&folder).unwrap();
+        let csv = fs::read_to_string(folder.join("openstillview-benchmark.csv")).unwrap();
+        assert_eq!(csv.lines().next(), Some("file,mode,width,height,decode_ms,process_ram_mib,process_cpu_percent,status"));
+        assert!(csv.contains(",full-frame,0,0,"));
+        assert!(csv.contains(",streamed-downsampled,0,0,"));
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
