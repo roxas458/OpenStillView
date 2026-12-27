@@ -115,6 +115,7 @@ struct OpenStillView {
     status: String,
     zoom: f32,
     rotation: u16,
+    displayed_rotation: u16,
     show_sidebar: bool,
     dark_mode: bool,
     fullscreen: bool,
@@ -145,7 +146,7 @@ impl OpenStillView {
         let (worker_tx, worker_rx) = start_worker(cc.egui_ctx.clone(), request_epoch.clone());
         Self {
             current_path: None, pending_path: None, deferred_work: None, folder_images: Vec::new(), texture: None, image_size: None,
-            status: "Open an image or drop a file here".into(), zoom: 1.0, rotation: 0,
+            status: "Open an image or drop a file here".into(), zoom: 1.0, rotation: 0, displayed_rotation: 0,
             show_sidebar: settings.show_sidebar, dark_mode: settings.dark_mode, fullscreen: false,
             settings, gif_frames: Vec::new(), gif_index: 0, last_gif_tick: Instant::now(), gif_delays: Vec::new(),
             worker_tx, worker_rx, next_request: 1, active_request: 0,
@@ -207,6 +208,7 @@ impl OpenStillView {
             self.texture = Some(cached.texture.clone());
             self.image_size = Some(cached.size);
             self.current_path = Some(path.clone());
+            self.displayed_rotation = self.rotation;
             self.pending_path = None;
             self.gif_frames.clear();
             self.gif_delays.clear();
@@ -260,7 +262,7 @@ impl OpenStillView {
         while let Ok(message) = self.worker_rx.try_recv() {
             match message {
                 WorkResult::Opened { id, path, stamp, animated, decode_ms, result } if id == self.active_request => { self.pending_path = None; match result {
-                    Ok((mut frames, size, delays)) if !frames.is_empty() => {
+                    Ok((mut frames, size, delays)) if !frames.is_empty() && stamp.is_some() && stamp == file_stamp(&path) => {
                         let first = if animated { frames[0].clone() } else { frames.remove(0) };
                         let texture = ctx.load_texture("main-image", first, egui::TextureOptions::LINEAR);
                         self.texture = Some(texture.clone());
@@ -291,12 +293,13 @@ impl OpenStillView {
                         self.gif_index = 0;
                         self.last_gif_tick = Instant::now();
                         self.current_path = Some(path.clone());
+                        self.displayed_rotation = self.rotation;
                         self.zoom = 1.0;
                         if self.folder_images.first().is_some_and(|item| item.path.parent() != path.parent()) { self.folder_images.clear(); }
                         self.status = format!("{} · decoded in {} ms", path.display(), decode_ms);
                     }
-                    Ok(_) => self.status = "Image contains no displayable frames".into(),
-                    Err(error) => self.status = format!("Unable to decode image: {error:#}"),
+                    Ok(_) => { self.rotation = self.displayed_rotation; self.status = "Image is empty or changed during loading; reopen it".into(); },
+                    Err(error) => { self.rotation = self.displayed_rotation; self.status = format!("Unable to decode image: {error:#}"); },
                 } },
                 WorkResult::Opened { .. } => {}
                 WorkResult::FolderScanned { id, path, images } if id == self.active_request && self.current_path.as_ref() == Some(&path) => {
@@ -880,6 +883,7 @@ fn decoder_limits() -> image::Limits {
 }
 
 fn ensure_pixel_limit(width: u32, height: u32) -> anyhow::Result<()> {
+    anyhow::ensure!(width > 0 && height > 0, "Image dimensions must be nonzero");
     let pixels = u64::from(width).saturating_mul(u64::from(height));
     anyhow::ensure!(pixels <= MAX_SOURCE_PIXELS, "Image is too large ({width} × {height}); maximum supported size is {MAX_SOURCE_PIXELS} pixels");
     Ok(())
@@ -1068,8 +1072,8 @@ fn translate_status(status: &str) -> String {
 fn app_icon() -> egui::IconData { egui::IconData { rgba: icon::icon_rgba(), width: 64, height: 64 } }
 
 fn main() -> eframe::Result<()> {
-    let args: Vec<String> = std::env::args().collect();
-    if args.get(1).is_some_and(|arg| arg == "--benchmark") {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|arg| arg == std::ffi::OsStr::new("--benchmark")) {
         let folder = args.get(2).map(PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
         if let Err(error) = run_benchmark(&folder) {
             eprintln!("Benchmark failed: {error:#}");
@@ -1099,6 +1103,18 @@ mod tests {
     }
 
     #[test]
+    fn malformed_images_return_errors() {
+        let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+        for extension in ["png", "jpg", "gif", "bmp", "tiff", "webp"] {
+            let path = std::env::temp_dir().join(format!("openstillview-invalid-{}-{id}.{extension}", std::process::id()));
+            fs::write(&path, b"not an image").unwrap();
+            assert!(load_image_frames(&path, 0).is_err(), "{extension}");
+            assert!(load_thumbnail(&path).is_err(), "{extension}");
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
     fn file_stamp_detects_size_changes_and_deletion() {
         let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("openstillview-stamp-{}-{id}", std::process::id()));
@@ -1112,6 +1128,8 @@ mod tests {
 
     #[test]
     fn rejects_images_over_pixel_budget() {
+        assert!(ensure_pixel_limit(0, 100).is_err());
+        assert!(ensure_pixel_limit(100, 0).is_err());
         assert!(ensure_pixel_limit(8000, 6000).is_err());
         assert!(ensure_pixel_limit(4000, 4000).is_ok());
     }
