@@ -5,7 +5,7 @@ use std::{
     fmt::Write as FmtWrite,
     io::BufReader,
     path::{Path, PathBuf},
-    sync::{atomic::{AtomicU64, Ordering}, mpsc::{self, Receiver, SyncSender, TrySendError}, Arc},
+    sync::{atomic::{AtomicU64, Ordering}, mpsc::{self, Receiver, SyncSender, TrySendError, TryRecvError}, Arc},
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -265,7 +265,18 @@ impl OpenStillView {
     }
 
     fn receive_worker_results(&mut self, ctx: &egui::Context) {
-        while let Ok(message) = self.worker_rx.try_recv() {
+        loop {
+            let message = match self.worker_rx.try_recv() {
+                Ok(message) => message,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.pending_path = None;
+                    self.deferred_work = None;
+                    self.rotation = self.displayed_rotation;
+                    self.status = "Background worker unavailable".into();
+                    break;
+                }
+            };
             match message {
                 WorkResult::Opened { id, path, stamp, animated, decode_ms, result } if id == self.active_request => { self.pending_path = None; match result {
                     Ok((mut frames, size, delays)) if !frames.is_empty() && stamp.is_some() && stamp == file_stamp(&path) => {
@@ -584,6 +595,13 @@ impl eframe::App for OpenStillView {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) { self.save_settings(); }
 }
 
+fn guarded_decode<T>(decode: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode)) {
+        Ok(result) => result,
+        Err(_) => Err(anyhow::anyhow!("Image decoder encountered an internal error")),
+    }
+}
+
 fn start_worker(ctx: egui::Context, epoch: Arc<AtomicU64>) -> (SyncSender<Work>, Receiver<WorkResult>) {
     let (work_tx, work_rx) = mpsc::sync_channel::<Work>(24);
     let (result_tx, result_rx) = mpsc::sync_channel::<WorkResult>(4);
@@ -597,7 +615,7 @@ fn start_worker(ctx: egui::Context, epoch: Arc<AtomicU64>) -> (SyncSender<Work>,
                     let animated = detected_format(&path) == Some(image::ImageFormat::Gif);
                     let started = Instant::now();
                     let stamp = file_stamp(&path);
-                    let result = load_image_frames(&path, rotation).and_then(|value| {
+                    let result = guarded_decode(|| load_image_frames(&path, rotation)).and_then(|value| {
                         anyhow::ensure!(stamp.is_some() && stamp == file_stamp(&path), "File changed during decoding; reopen it");
                         Ok(value)
                     });
@@ -617,7 +635,7 @@ fn start_worker(ctx: egui::Context, epoch: Arc<AtomicU64>) -> (SyncSender<Work>,
                 Work::Thumbnail { request_id, path } => {
                     if request_id != epoch.load(Ordering::Relaxed) { continue; }
                     let stamp = file_stamp(&path);
-                    let result = load_thumbnail(&path);
+                    let result = guarded_decode(|| load_thumbnail(&path));
                     if request_id != epoch.load(Ordering::Relaxed) { continue; }
                     if result_tx.send(WorkResult::Thumbnail { request_id, path, stamp, result }).is_err() { break; }
                     ctx.request_repaint();
@@ -626,7 +644,7 @@ fn start_worker(ctx: egui::Context, epoch: Arc<AtomicU64>) -> (SyncSender<Work>,
                     if request_id != epoch.load(Ordering::Relaxed) { continue; }
                     if detected_format(&path) == Some(image::ImageFormat::Gif) { continue; }
                     let stamp = file_stamp(&path);
-                    let result = load_image_frames(&path, rotation).and_then(|(frames, size, _delays)| {
+                    let result = guarded_decode(|| load_image_frames(&path, rotation)).and_then(|(frames, size, _delays)| {
                         let frame = frames.into_iter().next().ok_or_else(|| anyhow::anyhow!("Image contains no displayable frames"))?;
                         Ok((frame, size))
                     });
@@ -1190,6 +1208,12 @@ mod tests {
         assert_eq!(frames.len(), delays.len());
         assert!(frames[0].size[1] <= MAX_DISPLAY_DIMENSION as usize);
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn decoder_panic_becomes_recoverable_error() {
+        assert!(guarded_decode::<()>(|| panic!("simulated decoder failure")).is_err());
+        assert_eq!(guarded_decode(|| Ok(42)).unwrap(), 42);
     }
 
     #[test]
