@@ -162,7 +162,7 @@ impl OpenStillView {
         match self.worker_tx.try_send(work) {
             Ok(()) => {},
             Err(TrySendError::Full(work)) => self.deferred_work = Some(work),
-            Err(TrySendError::Disconnected(_)) => { self.pending_path = None; self.status = "Background worker unavailable".into(); }
+            Err(TrySendError::Disconnected(_)) => { self.pending_path = None; self.rotation = self.displayed_rotation; self.status = "Background worker unavailable".into(); }
         }
     }
 
@@ -187,6 +187,7 @@ impl OpenStillView {
             self.active_request = id;
             self.request_epoch.store(id, Ordering::Relaxed);
             self.pending_path = None;
+            self.rotation = self.displayed_rotation;
             self.submit_foreground(Work::ScanDirectory { id, folder });
         }
     }
@@ -549,6 +550,7 @@ impl eframe::App for OpenStillView {
                 self.active_request = id;
                 self.request_epoch.store(id, Ordering::Relaxed);
                 self.pending_path = None;
+                self.rotation = self.displayed_rotation;
                 self.status = format!("Scanning {}…", path.display());
                 self.submit_foreground(Work::ScanDirectory { id, folder: path });
             } else { self.open_image(path); }
@@ -627,7 +629,7 @@ fn start_worker(ctx: egui::Context, epoch: Arc<AtomicU64>) -> (SyncSender<Work>,
 }
 
 fn load_thumbnail(path: &Path) -> anyhow::Result<egui::ColorImage> {
-    let reader = ImageReader::open(path)?.with_guessed_format()?;
+    let reader = bounded_reader(path)?;
     let (width, height) = reader.into_dimensions()?;
     ensure_pixel_limit(width, height)?;
     let image = if is_jpeg(path) {
@@ -645,7 +647,7 @@ fn load_thumbnail(path: &Path) -> anyhow::Result<egui::ColorImage> {
 fn load_image_frames(path: &Path, rotation: u16) -> anyhow::Result<(Vec<egui::ColorImage>, [usize; 2], Vec<Duration>)> {
     let is_gif = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("gif"));
     if !is_gif {
-        let reader = ImageReader::open(path)?.with_guessed_format()?;
+        let reader = bounded_reader(path)?;
         let (width, height) = reader.into_dimensions()?;
         ensure_pixel_limit(width, height)?;
         let decoded = if is_jpeg(path) {
@@ -833,6 +835,7 @@ fn decode_scaled_jpeg(path: &Path, target_dimension: u32) -> anyhow::Result<Dyna
     let original = decoder.info().ok_or_else(|| anyhow::anyhow!("JPEG metadata is unavailable"))?;
     ensure_pixel_limit(u32::from(original.width), u32::from(original.height))?;
     let pixel_format = original.pixel_format;
+    if matches!(pixel_format, PixelFormat::L16) { return bounded_reader(path)?.decode().map_err(Into::into); }
     let requested = target_dimension.min(u16::MAX as u32).max(1) as u16;
     let (width, height) = if original.width > requested || original.height > requested {
         { let longest = u32::from(original.width.max(original.height));
@@ -877,7 +880,10 @@ fn decode_scaled_jpeg(path: &Path, target_dimension: u32) -> anyhow::Result<Dyna
             return Ok(bounded_reader(path)?.decode()?);
         }
     };
-    Ok(image)
+    let target = target_dimension.max(1);
+    if image.width().max(image.height()) > target {
+        Ok(image.resize(target, target, image::imageops::FilterType::Triangle))
+    } else { Ok(image) }
 }
 
 fn bounded_reader(path: &Path) -> anyhow::Result<ImageReader<BufReader<fs::File>>> {
@@ -1278,7 +1284,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("openstillview-jpeg-{id}.jpg"));
         DynamicImage::new_rgb8(3000, 1500).save_with_format(&path, image::ImageFormat::Jpeg)
             .expect("write JPEG fixture");
-        let decoded = decode_scaled_jpeg(&path, 512).expect("scaled JPEG decode").resize(512, 512, image::imageops::FilterType::Triangle);
+        let decoded = decode_scaled_jpeg(&path, 512).expect("scaled JPEG decode");
         assert!(decoded.width() <= 512);
         assert!(decoded.height() <= 512);
         assert!(decoded.width() >= 300);
