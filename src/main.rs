@@ -544,7 +544,7 @@ impl eframe::App for OpenStillView {
                                 } else {
                                     ui.allocate_exact_size(egui::vec2(56.0,56.0), egui::Sense::hover());
                                 }
-                                if ui.selectable_label(selected,name.as_ref()).clicked() { selected_path = Some(path.clone()); }
+                                if ui.selectable_label(selected,&*name).clicked() { selected_path = Some(path.clone()); }
                             });
                             if ui.is_rect_visible(response.response.rect) { visible.push(index); }
                             ui.separator();
@@ -612,9 +612,9 @@ fn start_worker(ctx: egui::Context, epoch: Arc<AtomicU64>) -> (SyncSender<Work>,
             }
             match work {
                 Work::Open { id, path, rotation } => {
-                    let animated = detected_format(&path) == Some(image::ImageFormat::Gif);
                     let started = Instant::now();
                     let stamp = file_stamp(&path);
+                    let animated = detected_format(&path) == Some(image::ImageFormat::Gif);
                     let result = guarded_decode(|| load_image_frames(&path, rotation)).and_then(|value| {
                         anyhow::ensure!(stamp.is_some() && stamp == file_stamp(&path), "File changed during decoding; reopen it");
                         Ok(value)
@@ -642,9 +642,10 @@ fn start_worker(ctx: egui::Context, epoch: Arc<AtomicU64>) -> (SyncSender<Work>,
                 }
                 Work::Prefetch { request_id, path, rotation } => {
                     if request_id != epoch.load(Ordering::Relaxed) { continue; }
-                    if detected_format(&path) == Some(image::ImageFormat::Gif) { continue; }
                     let stamp = file_stamp(&path);
+                    if detected_format(&path) == Some(image::ImageFormat::Gif) { continue; }
                     let result = guarded_decode(|| load_image_frames(&path, rotation)).and_then(|(frames, size, _delays)| {
+                        anyhow::ensure!(frames.len() == 1, "Animated images are not eligible for static prefetch");
                         let frame = frames.into_iter().next().ok_or_else(|| anyhow::anyhow!("Image contains no displayable frames"))?;
                         Ok((frame, size))
                     });
@@ -1049,13 +1050,13 @@ fn run_benchmark(folder: &Path) -> anyhow::Result<()> {
     let mut peak_ram = 0u64;
 
     for path in &images {
-        if is_png(path) {
+        if is_png(path) || (detected_format(path).is_none() && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png"))) {
             let started = Instant::now();
-            let baseline = (|| -> anyhow::Result<DynamicImage> {
+            let baseline = guarded_decode(|| -> anyhow::Result<DynamicImage> {
                 let (width, height) = bounded_reader(path)?.into_dimensions()?;
                 ensure_pixel_limit(width, height)?;
                 Ok(bounded_reader(path)?.decode()?)
-            })();
+            });
             let baseline_ms = started.elapsed().as_millis();
             system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
             let (baseline_ram, baseline_cpu) = system.process(pid)
@@ -1079,7 +1080,7 @@ fn run_benchmark(folder: &Path) -> anyhow::Result<()> {
             }
 
             let started = Instant::now();
-            let streamed = decode_png_streaming(path, MAX_DISPLAY_DIMENSION);
+            let streamed = guarded_decode(|| decode_png_streaming(path, MAX_DISPLAY_DIMENSION));
             let streamed_ms = started.elapsed().as_millis();
             system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
             let (stream_ram, stream_cpu) = system.process(pid)
@@ -1104,7 +1105,7 @@ fn run_benchmark(folder: &Path) -> anyhow::Result<()> {
             }
         } else {
             let started = Instant::now();
-            let result = load_image_frames(path, 0);
+            let result = guarded_decode(|| load_image_frames(path, 0));
             let elapsed = started.elapsed().as_millis();
             total_ms = total_ms.saturating_add(elapsed);
             system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
