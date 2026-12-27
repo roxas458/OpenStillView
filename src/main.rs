@@ -594,8 +594,7 @@ fn start_worker(ctx: egui::Context, epoch: Arc<AtomicU64>) -> (SyncSender<Work>,
             }
             match work {
                 Work::Open { id, path, rotation } => {
-                    let animated = path.extension().and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("gif"));
+                    let animated = detected_format(&path) == Some(image::ImageFormat::Gif);
                     let started = Instant::now();
                     let stamp = file_stamp(&path);
                     let result = load_image_frames(&path, rotation).and_then(|value| {
@@ -625,7 +624,7 @@ fn start_worker(ctx: egui::Context, epoch: Arc<AtomicU64>) -> (SyncSender<Work>,
                 }
                 Work::Prefetch { request_id, path, rotation } => {
                     if request_id != epoch.load(Ordering::Relaxed) { continue; }
-                    if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("gif")) { continue; }
+                    if detected_format(&path) == Some(image::ImageFormat::Gif) { continue; }
                     let stamp = file_stamp(&path);
                     let result = load_image_frames(&path, rotation).and_then(|(frames, size, _delays)| {
                         let frame = frames.into_iter().next().ok_or_else(|| anyhow::anyhow!("Image contains no displayable frames"))?;
@@ -670,7 +669,7 @@ fn load_thumbnail(path: &Path) -> anyhow::Result<egui::ColorImage> {
 }
 
 fn load_image_frames(path: &Path, rotation: u16) -> anyhow::Result<(Vec<egui::ColorImage>, [usize; 2], Vec<Duration>)> {
-    let is_gif = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("gif"));
+    let is_gif = detected_format(path) == Some(image::ImageFormat::Gif);
     if !is_gif {
         let reader = bounded_reader(path)?;
         let (width, height) = reader.into_dimensions()?;
@@ -723,8 +722,7 @@ fn load_image_frames(path: &Path, rotation: u16) -> anyhow::Result<(Vec<egui::Co
 }
 
 fn is_png(path: &Path) -> bool {
-    path.extension().and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+    detected_format(path) == Some(image::ImageFormat::Png)
 }
 
 fn decode_png_streaming(path: &Path, target_dimension: u32) -> anyhow::Result<DynamicImage> {
@@ -850,9 +848,12 @@ fn decode_png_streaming(path: &Path, target_dimension: u32) -> anyhow::Result<Dy
     Ok(DynamicImage::ImageRgba8(image))
 }
 
+fn detected_format(path: &Path) -> Option<image::ImageFormat> {
+    ImageReader::open(path).ok()?.with_guessed_format().ok()?.format()
+}
+
 fn is_jpeg(path: &Path) -> bool {
-    path.extension().and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg"))
+    detected_format(path) == Some(image::ImageFormat::Jpeg)
 }
 
 fn decode_scaled_jpeg(path: &Path, target_dimension: u32) -> anyhow::Result<DynamicImage> {
@@ -1188,6 +1189,19 @@ mod tests {
         assert_eq!(size, [2, 5000]);
         assert_eq!(frames.len(), delays.len());
         assert!(frames[0].size[1] <= MAX_DISPLAY_DIMENSION as usize);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn image_format_is_detected_even_with_wrong_extension() {
+        let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("openstillview-format-{}-{id}.jpg", std::process::id()));
+        DynamicImage::new_rgba8(8, 4).save_with_format(&path, image::ImageFormat::Gif).unwrap();
+        assert_eq!(detected_format(&path), Some(image::ImageFormat::Gif));
+        assert!(!is_jpeg(&path));
+        let (frames, size, _) = load_image_frames(&path, 0).unwrap();
+        assert_eq!(size, [8, 4]);
+        assert_eq!(frames.len(), 1);
         fs::remove_file(path).unwrap();
     }
 
