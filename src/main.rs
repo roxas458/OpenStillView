@@ -235,12 +235,13 @@ impl OpenStillView {
     fn move_image(&mut self, offset: isize) {
         if self.folder_images.is_empty() { return; }
         let current = self.pending_path.as_ref().or(self.current_path.as_ref())
-            .and_then(|p| self.folder_images.iter().position(|item| &item.path == p)).unwrap_or(0);
-        let next = (current as isize + offset).rem_euclid(self.folder_images.len() as isize) as usize;
+            .and_then(|p| self.folder_images.iter().position(|item| &item.path == p));
+        let next = navigation_index(current, offset, self.folder_images.len()).unwrap_or(0);
         self.open_image(self.folder_images[next].path.clone());
     }
 
     fn rotate(&mut self, clockwise: bool) {
+        if self.pending_path.is_none() && self.current_path.is_none() { return; }
         self.rotation = if clockwise { (self.rotation + 90) % 360 } else { (self.rotation + 270) % 360 };
         if let Some(path) = self.pending_path.clone().or_else(|| self.current_path.clone()) { self.open_image(path); }
     }
@@ -539,7 +540,17 @@ impl eframe::App for OpenStillView {
         });
 
         let dropped = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()));
-        if let Some(path) = dropped { self.open_image(path); }
+        if let Some(path) = dropped {
+            if path.is_dir() {
+                let id = self.next_request;
+                self.next_request = self.next_request.wrapping_add(1).max(1);
+                self.active_request = id;
+                self.request_epoch.store(id, Ordering::Relaxed);
+                self.pending_path = None;
+                self.status = format!("Scanning {}…", path.display());
+                self.submit_foreground(Work::ScanDirectory { id, folder: path });
+            } else { self.open_image(path); }
+        }
         if self.deferred_work.is_some() { ctx.request_repaint_after(Duration::from_millis(16)); }
     }
 
@@ -924,6 +935,14 @@ fn rotate_image(image: DynamicImage, degrees: u16) -> DynamicImage {
     match degrees { 90 => image.rotate90(), 180 => image.rotate180(), 270 => image.rotate270(), _ => image }
 }
 
+fn navigation_index(current: Option<usize>, offset: isize, len: usize) -> Option<usize> {
+    if len == 0 { return None; }
+    match current.filter(|&index| index < len) {
+        Some(index) => Some((index as i128 + offset as i128).rem_euclid(len as i128) as usize),
+        None => Some(if offset < 0 { len - 1 } else { 0 }),
+    }
+}
+
 fn find_images(folder: &Path) -> Vec<PathBuf> {
     let mut images: Vec<PathBuf> = fs::read_dir(folder).ok().into_iter().flatten()
         .filter_map(Result::ok).map(|entry| entry.path())
@@ -1100,6 +1119,15 @@ mod tests {
         assert_eq!(limits.max_alloc, Some(MAX_DECODE_ALLOCATION));
         assert_eq!(limits.max_image_width, Some(MAX_SOURCE_PIXELS as u32));
         assert_eq!(limits.max_image_height, Some(MAX_SOURCE_PIXELS as u32));
+    }
+
+    #[test]
+    fn navigation_handles_empty_missing_and_wrapping_selection() {
+        assert_eq!(navigation_index(None, 1, 0), None);
+        assert_eq!(navigation_index(None, 1, 3), Some(0));
+        assert_eq!(navigation_index(None, -1, 3), Some(2));
+        assert_eq!(navigation_index(Some(2), 1, 3), Some(0));
+        assert_eq!(navigation_index(Some(0), -1, 3), Some(2));
     }
 
     #[test]
