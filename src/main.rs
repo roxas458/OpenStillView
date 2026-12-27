@@ -218,6 +218,8 @@ impl OpenStillView {
             self.image_lru.retain(|key| key != &cache_key);
             self.image_lru.push_back(cache_key);
             if self.folder_images.first().is_some_and(|item| item.path.parent() != path.parent()) { self.folder_images.clear(); }
+            let folder = path.parent().map(Path::to_path_buf);
+            if self.settings.last_folder != folder { self.settings.last_folder = folder; self.save_settings(); }
             self.submit_foreground(Work::ScanFolder { id, path: path.clone() });
             return;
         }
@@ -675,22 +677,21 @@ fn load_image_frames(path: &Path, rotation: u16) -> anyhow::Result<(Vec<egui::Co
     anyhow::ensure!((width as u64) * (height as u64) <= MAX_GIF_TOTAL_PIXELS as u64, "GIF frame exceeds animation pixel budget");
     let mut output = Vec::new();
     let mut total_pixels = 0usize;
-    let mut dimensions = [0usize;2];
+    let dimensions = if matches!(rotation, 90 | 270) { [height as usize, width as usize] } else { [width as usize, height as usize] };
     let mut delays = Vec::new();
-    for frame in decoder.into_frames() {
-        if output.len() >= MAX_GIF_FRAMES { break; }
+    for frame in decoder.into_frames().take(MAX_GIF_FRAMES) {
         let frame = frame?;
         let (numerator, denominator) = frame.delay().numer_denom_ms();
         let delay_ms = numerator as u64 / denominator.max(1) as u64;
-        let image = rotate_image(DynamicImage::ImageRgba8(frame.into_buffer()), rotation).to_rgba8();
+        let image = downsample_for_display(rotate_image(DynamicImage::ImageRgba8(frame.into_buffer()), rotation)).into_rgba8();
         let size = [image.width() as usize, image.height() as usize];
         let pixels = size[0].saturating_mul(size[1]);
         if total_pixels.saturating_add(pixels) > MAX_GIF_TOTAL_PIXELS { break; }
         total_pixels += pixels;
         delays.push(Duration::from_millis(delay_ms.max(20)));
-        dimensions = size;
         output.push(egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()));
     }
+    anyhow::ensure!(!output.is_empty(), "Image contains no displayable frames");
     Ok((output, dimensions, delays))
 }
 
@@ -1085,6 +1086,8 @@ fn translate_status(status: &str) -> String {
         "No supported images found in this folder" => "В папке нет поддерживаемых изображений",
         "Background queue is busy; please retry in a moment" => "Очередь занята, повторите попытку",
         "Image contains no displayable frames" => "Нет кадров для отображения",
+        "Background worker unavailable" => "Фоновый обработчик недоступен",
+        "Image is empty or changed during loading; reopen it" => "Изображение пустое или изменилось при загрузке; откройте его снова",
         _ => status,
     }.to_owned()
 }
@@ -1119,6 +1122,18 @@ mod tests {
         assert_eq!(limits.max_alloc, Some(MAX_DECODE_ALLOCATION));
         assert_eq!(limits.max_image_width, Some(MAX_SOURCE_PIXELS as u32));
         assert_eq!(limits.max_image_height, Some(MAX_SOURCE_PIXELS as u32));
+    }
+
+    #[test]
+    fn gif_display_preserves_original_dimensions_and_bounds_texture() {
+        let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("openstillview-wide-gif-{}-{id}.gif", std::process::id()));
+        DynamicImage::new_rgba8(5000, 2).save_with_format(&path, image::ImageFormat::Gif).unwrap();
+        let (frames, size, delays) = load_image_frames(&path, 90).unwrap();
+        assert_eq!(size, [2, 5000]);
+        assert_eq!(frames.len(), delays.len());
+        assert!(frames[0].size[1] <= MAX_DISPLAY_DIMENSION as usize);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
