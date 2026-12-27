@@ -214,8 +214,8 @@ impl OpenStillView {
             self.current_path = Some(path.clone());
             self.displayed_rotation = self.rotation;
             self.pending_path = None;
-            self.gif_frames.clear();
-            self.gif_delays.clear();
+            self.gif_frames = Vec::new();
+            self.gif_delays = Vec::new();
             self.gif_index = 0;
             self.zoom = 1.0;
             self.status = path.display().to_string();
@@ -319,11 +319,24 @@ impl OpenStillView {
                     self.request_prefetch();
                 }
                 WorkResult::FolderScanned { .. } => {}
-                WorkResult::DirectoryScanned { id, folder: _, images } if id == self.active_request => {
-                    if let Some(first) = images.first() {
-                        self.open_image(first.clone());
+                WorkResult::DirectoryScanned { id, folder, images } if id == self.active_request => {
+                    if let Some(first) = images.first().cloned() {
+                        self.folder_images = images.into_iter().map(|path| GalleryItem { path, requested: false }).collect();
+                        self.open_image(first);
                     } else {
                         self.folder_images.clear();
+                        self.current_path = None;
+                        self.pending_path = None;
+                        self.texture = None;
+                        self.image_size = None;
+                        self.gif_frames = Vec::new();
+                        self.gif_delays = Vec::new();
+                        self.gif_index = 0;
+                        self.rotation = 0;
+                        self.displayed_rotation = 0;
+                        self.zoom = 1.0;
+                        self.settings.last_folder = Some(folder);
+                        self.save_settings();
                         self.status = "No supported images found in this folder".into();
                     }
                 }
@@ -385,13 +398,18 @@ impl OpenStillView {
         let Some(next) = self.folder_images.get(index + 1).or_else(|| self.folder_images.first()) else { return; };
         let path = next.path.clone();
         let key = (path.clone(), 0);
-        if path != *current && !self.image_cache.contains_key(&key) {
+        let stamp = file_stamp(&path);
+        if self.image_cache.get(&key).is_some_and(|cached| stamp.is_none() || cached.stamp != stamp) {
+            if let Some(old) = self.image_cache.remove(&key) { self.image_cache_bytes = self.image_cache_bytes.saturating_sub(old.bytes); }
+            self.image_lru.retain(|entry| entry != &key);
+        }
+        if path != *current && stamp.is_some() && !self.image_cache.contains_key(&key) {
             let _ = self.worker_tx.try_send(Work::Prefetch { request_id: self.active_request, path, rotation: 0 });
         }
     }
 
     fn request_visible_thumbnails(&mut self, visible: &[usize]) {
-        if self.deferred_work.is_some() { return; }
+        if self.deferred_work.is_some() || self.pending_path.is_some() { return; }
         let mut queued = 0;
         for &index in visible {
             if let Some(item) = self.folder_images.get_mut(index) {
