@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{atomic::{AtomicU64, Ordering}, mpsc::{self, Receiver, SyncSender, TrySendError}, Arc},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use directories::ProjectDirs;
@@ -84,7 +84,17 @@ impl RuntimeMetrics {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp { len: u64, modified: SystemTime }
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_file() { return None; }
+    Some(FileStamp { len: metadata.len(), modified: metadata.modified().ok()? })
+}
+
 struct CachedImage {
+    stamp: Option<FileStamp>,
     texture: egui::TextureHandle,
     size: [usize; 2],
     bytes: usize,
@@ -118,6 +128,7 @@ struct OpenStillView {
     next_request: u64,
     active_request: u64,
     thumbnail_cache: HashMap<PathBuf, egui::TextureHandle>,
+    thumbnail_stamps: HashMap<PathBuf, Option<FileStamp>>,
     thumbnail_lru: VecDeque<PathBuf>,
     image_cache: HashMap<(PathBuf, u16), CachedImage>,
     image_lru: VecDeque<(PathBuf, u16)>,
@@ -138,7 +149,7 @@ impl OpenStillView {
             show_sidebar: settings.show_sidebar, dark_mode: settings.dark_mode, fullscreen: false,
             settings, gif_frames: Vec::new(), gif_index: 0, last_gif_tick: Instant::now(), gif_delays: Vec::new(),
             worker_tx, worker_rx, next_request: 1, active_request: 0,
-            thumbnail_cache: HashMap::new(), thumbnail_lru: VecDeque::new(),
+            thumbnail_cache: HashMap::new(), thumbnail_stamps: HashMap::new(), thumbnail_lru: VecDeque::new(),
             image_cache: HashMap::new(), image_lru: VecDeque::new(), image_cache_bytes: 0,
             request_epoch,
             runtime_metrics: RuntimeMetrics::new(),
@@ -183,6 +194,11 @@ impl OpenStillView {
         if self.pending_path.as_ref().or(self.current_path.as_ref()) != Some(&path) { self.rotation = 0; }
         self.deferred_work = None;
         let cache_key = (path.clone(), self.rotation);
+        let stamp = file_stamp(&path);
+        if self.image_cache.get(&cache_key).is_some_and(|cached| stamp.is_none() || cached.stamp != stamp) {
+            if let Some(old) = self.image_cache.remove(&cache_key) { self.image_cache_bytes = self.image_cache_bytes.saturating_sub(old.bytes); }
+            self.image_lru.retain(|key| key != &cache_key);
+        }
         if let Some(cached) = self.image_cache.get(&cache_key) {
             let id = self.next_request;
             self.next_request = self.next_request.wrapping_add(1).max(1);
@@ -258,7 +274,7 @@ impl OpenStillView {
                                     self.image_cache_bytes = self.image_cache_bytes.saturating_sub(previous.bytes);
                                 }
                                 self.image_lru.retain(|entry| entry != &key);
-                                self.image_cache.insert(key.clone(), CachedImage { texture, size, bytes });
+                                self.image_cache.insert(key.clone(), CachedImage { stamp: file_stamp(&path), texture, size, bytes });
                                 self.image_lru.push_back(key);
                                 self.image_cache_bytes = self.image_cache_bytes.saturating_add(bytes);
                                 while self.image_cache_bytes > IMAGE_CACHE_LIMIT_BYTES {
@@ -284,6 +300,12 @@ impl OpenStillView {
                 } },
                 WorkResult::Opened { .. } => {}
                 WorkResult::FolderScanned { id, path, images } if id == self.active_request && self.current_path.as_ref() == Some(&path) => {
+                    let stale: Vec<_> = self.thumbnail_stamps.iter().filter(|(path, stamp)| stamp.is_none() || file_stamp(path) != **stamp).map(|(path, _)| path.clone()).collect();
+                    for path in stale {
+                        self.thumbnail_cache.remove(&path);
+                        self.thumbnail_stamps.remove(&path);
+                        self.thumbnail_lru.retain(|key| key != &path);
+                    }
                     self.folder_images = images.into_iter().map(|path| GalleryItem { path, requested: false }).collect();
                     self.request_prefetch();
                 }
@@ -305,7 +327,7 @@ impl OpenStillView {
                             let bytes = texture_size[0].saturating_mul(texture_size[1]).saturating_mul(4);
                             if bytes <= IMAGE_CACHE_LIMIT_BYTES {
                                 let texture = ctx.load_texture("prefetched-image", image, egui::TextureOptions::LINEAR);
-                                self.image_cache.insert(key.clone(), CachedImage { texture, size, bytes });
+                                self.image_cache.insert(key.clone(), CachedImage { stamp: file_stamp(&path), texture, size, bytes });
                                 self.image_lru.push_back(key);
                                 self.image_cache_bytes = self.image_cache_bytes.saturating_add(bytes);
                                 while self.image_cache_bytes > IMAGE_CACHE_LIMIT_BYTES {
@@ -329,11 +351,13 @@ impl OpenStillView {
                                 image, egui::TextureOptions::LINEAR
                             );
                             self.thumbnail_cache.insert(path.clone(), texture);
+                            self.thumbnail_stamps.insert(path.clone(), file_stamp(&path));
                             self.thumbnail_lru.retain(|cached| cached != &path);
                             self.thumbnail_lru.push_back(path.clone());
                             while self.thumbnail_lru.len() > THUMBNAIL_CACHE_LIMIT {
                                 if let Some(oldest) = self.thumbnail_lru.pop_front() {
                                     self.thumbnail_cache.remove(&oldest);
+                                    self.thumbnail_stamps.remove(&oldest);
                                     if let Some(item) = self.folder_images.iter_mut().find(|item| item.path == oldest) { item.requested = false; }
                                 }
                             }
@@ -349,9 +373,9 @@ impl OpenStillView {
         let Some(index) = self.folder_images.iter().position(|item| &item.path == current) else { return; };
         let Some(next) = self.folder_images.get(index + 1).or_else(|| self.folder_images.first()) else { return; };
         let path = next.path.clone();
-        let key = (path.clone(), self.rotation);
+        let key = (path.clone(), 0);
         if path != *current && !self.image_cache.contains_key(&key) {
-            let _ = self.worker_tx.try_send(Work::Prefetch { request_id: self.active_request, path, rotation: self.rotation });
+            let _ = self.worker_tx.try_send(Work::Prefetch { request_id: self.active_request, path, rotation: 0 });
         }
     }
 
@@ -361,6 +385,10 @@ impl OpenStillView {
         for &index in visible {
             if queued >= 3 { break; }
             if let Some(item) = self.folder_images.get_mut(index) {
+                if self.thumbnail_cache.contains_key(&item.path) {
+                    self.thumbnail_lru.retain(|path| path != &item.path);
+                    self.thumbnail_lru.push_back(item.path.clone());
+                }
                 if !self.thumbnail_cache.contains_key(&item.path) && !item.requested {
                     item.requested = true;
                     if self.worker_tx.try_send(Work::Thumbnail { path: item.path.clone() }).is_err() {
@@ -1060,6 +1088,18 @@ mod tests {
         assert_eq!(limits.max_alloc, Some(MAX_DECODE_ALLOCATION));
         assert_eq!(limits.max_image_width, Some(MAX_SOURCE_PIXELS as u32));
         assert_eq!(limits.max_image_height, Some(MAX_SOURCE_PIXELS as u32));
+    }
+
+    #[test]
+    fn file_stamp_detects_size_changes_and_deletion() {
+        let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("openstillview-stamp-{}-{id}", std::process::id()));
+        fs::write(&path, b"a").unwrap();
+        let first = file_stamp(&path).unwrap();
+        fs::write(&path, b"longer").unwrap();
+        assert_ne!(Some(first), file_stamp(&path));
+        fs::remove_file(&path).unwrap();
+        assert!(file_stamp(&path).is_none());
     }
 
     #[test]
