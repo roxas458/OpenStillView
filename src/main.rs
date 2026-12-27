@@ -47,14 +47,14 @@ impl Default for Settings {
 
 enum Work {
     Open { id: u64, path: PathBuf, rotation: u16 },
-    Thumbnail { path: PathBuf },
+    Thumbnail { request_id: u64, path: PathBuf },
     ScanFolder { id: u64, path: PathBuf },
     ScanDirectory { id: u64, folder: PathBuf },
     Prefetch { request_id: u64, path: PathBuf, rotation: u16 },
 }
 enum WorkResult {
     Opened { id: u64, path: PathBuf, stamp: Option<FileStamp>, animated: bool, decode_ms: u128, result: anyhow::Result<(Vec<egui::ColorImage>, [usize; 2], Vec<Duration>)> },
-    Thumbnail { path: PathBuf, stamp: Option<FileStamp>, result: anyhow::Result<egui::ColorImage> },
+    Thumbnail { request_id: u64, path: PathBuf, stamp: Option<FileStamp>, result: anyhow::Result<egui::ColorImage> },
     FolderScanned { id: u64, path: PathBuf, images: Vec<PathBuf> },
     DirectoryScanned { id: u64, folder: PathBuf, images: Vec<PathBuf> },
     Prefetched { request_id: u64, path: PathBuf, stamp: Option<FileStamp>, rotation: u16, result: anyhow::Result<(egui::ColorImage, [usize; 2])> },
@@ -188,6 +188,7 @@ impl OpenStillView {
             self.request_epoch.store(id, Ordering::Relaxed);
             self.pending_path = None;
             self.rotation = self.displayed_rotation;
+            for item in &mut self.folder_images { item.requested = false; }
             self.submit_foreground(Work::ScanDirectory { id, folder });
         }
     }
@@ -196,6 +197,7 @@ impl OpenStillView {
         let path = if path.is_relative() { std::env::current_dir().map(|dir| dir.join(&path)).unwrap_or(path) } else { path };
         if self.pending_path.as_ref().or(self.current_path.as_ref()) != Some(&path) { self.rotation = 0; }
         self.deferred_work = None;
+        for item in &mut self.folder_images { item.requested = false; }
         let cache_key = (path.clone(), self.rotation);
         let stamp = file_stamp(&path);
         if self.image_cache.get(&cache_key).is_some_and(|cached| stamp.is_none() || cached.stamp != stamp) {
@@ -349,7 +351,7 @@ impl OpenStillView {
                     }
                 }
                 WorkResult::Prefetched { .. } => {}
-                WorkResult::Thumbnail { path, stamp, result } => {
+                WorkResult::Thumbnail { request_id, path, stamp, result } if request_id == self.active_request => {
                     if let Some(item) = self.folder_images.iter_mut().find(|item| item.path == path) {
                         if stamp.is_none() || stamp != file_stamp(&path) { item.requested = stamp.is_none() || file_stamp(&path).is_none(); continue; }
                         item.requested = true;
@@ -372,6 +374,7 @@ impl OpenStillView {
                         }
                     }
                 }
+                WorkResult::Thumbnail { .. } => {}
             }
         }
     }
@@ -399,7 +402,7 @@ impl OpenStillView {
                 }
                 if !self.thumbnail_cache.contains_key(&item.path) && !item.requested {
                     item.requested = true;
-                    if self.worker_tx.try_send(Work::Thumbnail { path: item.path.clone() }).is_err() {
+                    if self.worker_tx.try_send(Work::Thumbnail { request_id: self.active_request, path: item.path.clone() }).is_err() {
                         item.requested = false;
                     } else { queued += 1; }
                 }
@@ -551,6 +554,7 @@ impl eframe::App for OpenStillView {
                 self.request_epoch.store(id, Ordering::Relaxed);
                 self.pending_path = None;
                 self.rotation = self.displayed_rotation;
+                for item in &mut self.folder_images { item.requested = false; }
                 self.status = format!("Scanning {}…", path.display());
                 self.submit_foreground(Work::ScanDirectory { id, folder: path });
             } else { self.open_image(path); }
@@ -592,10 +596,12 @@ fn start_worker(ctx: egui::Context, epoch: Arc<AtomicU64>) -> (SyncSender<Work>,
                     if result_tx.send(WorkResult::FolderScanned { id, path, images }).is_err() { break; }
                     ctx.request_repaint();
                 }
-                Work::Thumbnail { path } => {
+                Work::Thumbnail { request_id, path } => {
+                    if request_id != epoch.load(Ordering::Relaxed) { continue; }
                     let stamp = file_stamp(&path);
                     let result = load_thumbnail(&path);
-                    if result_tx.send(WorkResult::Thumbnail { path, stamp, result }).is_err() { break; }
+                    if request_id != epoch.load(Ordering::Relaxed) { continue; }
+                    if result_tx.send(WorkResult::Thumbnail { request_id, path, stamp, result }).is_err() { break; }
                     ctx.request_repaint();
                 }
                 Work::Prefetch { request_id, path, rotation } => {
