@@ -681,7 +681,7 @@ fn load_thumbnail(path: &Path) -> anyhow::Result<egui::ColorImage> {
     } else {
         bounded_reader(path)?.decode()?
     };
-    let thumb = apply_orientation(image, exif_orientation(path)).thumbnail(THUMBNAIL_SIZE, THUMBNAIL_SIZE).to_rgba8();
+    let thumb = apply_orientation(image.thumbnail(THUMBNAIL_SIZE, THUMBNAIL_SIZE), exif_orientation(path)).into_rgba8();
     let size = [thumb.width() as usize, thumb.height() as usize];
     Ok(egui::ColorImage::from_rgba_unmultiplied(size, thumb.as_raw()))
 }
@@ -700,7 +700,7 @@ fn load_image_frames(path: &Path, rotation: u16) -> anyhow::Result<(Vec<egui::Co
             bounded_reader(path)?.decode()?
         };
         let orientation = exif_orientation(path);
-        let oriented = apply_orientation(decoded, orientation);
+        let oriented = apply_orientation(downsample_for_display(decoded), orientation);
         let swaps_axes = matches!(orientation, 5..=8) ^ matches!(rotation, 90 | 270);
         let original_size = if swaps_axes {
             [height as usize, width as usize]
@@ -708,8 +708,7 @@ fn load_image_frames(path: &Path, rotation: u16) -> anyhow::Result<(Vec<egui::Co
             [width as usize, height as usize]
         };
         let rotated = rotate_image(oriented, rotation);
-        let display = downsample_for_display(rotated);
-        let rgba = display.into_rgba8();
+        let rgba = rotated.into_rgba8();
         let size = [rgba.width() as usize, rgba.height() as usize];
         return Ok((vec![egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())], original_size, vec![Duration::from_secs(1)]));
     }
@@ -727,7 +726,7 @@ fn load_image_frames(path: &Path, rotation: u16) -> anyhow::Result<(Vec<egui::Co
         let frame = frame?;
         let (numerator, denominator) = frame.delay().numer_denom_ms();
         let delay_ms = numerator as u64 / denominator.max(1) as u64;
-        let image = downsample_for_display(rotate_image(DynamicImage::ImageRgba8(frame.into_buffer()), rotation)).into_rgba8();
+        let image = rotate_image(downsample_for_display(DynamicImage::ImageRgba8(frame.into_buffer())), rotation).into_rgba8();
         let size = [image.width() as usize, image.height() as usize];
         let pixels = size[0].saturating_mul(size[1]);
         if total_pixels.saturating_add(pixels) > MAX_GIF_TOTAL_PIXELS { break; }
@@ -1208,6 +1207,15 @@ mod tests {
         assert_eq!(frames.len(), delays.len());
         assert!(frames[0].size[1] <= MAX_DISPLAY_DIMENSION as usize);
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn downsample_before_rotation_preserves_display_bounds() {
+        let image = DynamicImage::new_rgba8(5000, 3);
+        let display = rotate_image(downsample_for_display(image), 90);
+        assert_eq!(display.height(), MAX_DISPLAY_DIMENSION);
+        assert!(display.width() > 0);
+        assert!(display.width() <= 3);
     }
 
     #[test]
