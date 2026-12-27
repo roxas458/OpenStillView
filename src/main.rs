@@ -53,11 +53,11 @@ enum Work {
     Prefetch { request_id: u64, path: PathBuf, rotation: u16 },
 }
 enum WorkResult {
-    Opened { id: u64, path: PathBuf, animated: bool, decode_ms: u128, result: anyhow::Result<(Vec<egui::ColorImage>, [usize; 2], Vec<Duration>)> },
-    Thumbnail { path: PathBuf, result: anyhow::Result<egui::ColorImage> },
+    Opened { id: u64, path: PathBuf, stamp: Option<FileStamp>, animated: bool, decode_ms: u128, result: anyhow::Result<(Vec<egui::ColorImage>, [usize; 2], Vec<Duration>)> },
+    Thumbnail { path: PathBuf, stamp: Option<FileStamp>, result: anyhow::Result<egui::ColorImage> },
     FolderScanned { id: u64, path: PathBuf, images: Vec<PathBuf> },
     DirectoryScanned { id: u64, folder: PathBuf, images: Vec<PathBuf> },
-    Prefetched { request_id: u64, path: PathBuf, rotation: u16, result: anyhow::Result<(egui::ColorImage, [usize; 2])> },
+    Prefetched { request_id: u64, path: PathBuf, stamp: Option<FileStamp>, rotation: u16, result: anyhow::Result<(egui::ColorImage, [usize; 2])> },
 }
 
 struct RuntimeMetrics {
@@ -259,7 +259,7 @@ impl OpenStillView {
     fn receive_worker_results(&mut self, ctx: &egui::Context) {
         while let Ok(message) = self.worker_rx.try_recv() {
             match message {
-                WorkResult::Opened { id, path, animated, decode_ms, result } if id == self.active_request => { self.pending_path = None; match result {
+                WorkResult::Opened { id, path, stamp, animated, decode_ms, result } if id == self.active_request => { self.pending_path = None; match result {
                     Ok((mut frames, size, delays)) if !frames.is_empty() => {
                         let first = if animated { frames[0].clone() } else { frames.remove(0) };
                         let texture = ctx.load_texture("main-image", first, egui::TextureOptions::LINEAR);
@@ -274,7 +274,7 @@ impl OpenStillView {
                                     self.image_cache_bytes = self.image_cache_bytes.saturating_sub(previous.bytes);
                                 }
                                 self.image_lru.retain(|entry| entry != &key);
-                                self.image_cache.insert(key.clone(), CachedImage { stamp: file_stamp(&path), texture, size, bytes });
+                                self.image_cache.insert(key.clone(), CachedImage { stamp, texture, size, bytes });
                                 self.image_lru.push_back(key);
                                 self.image_cache_bytes = self.image_cache_bytes.saturating_add(bytes);
                                 while self.image_cache_bytes > IMAGE_CACHE_LIMIT_BYTES {
@@ -319,15 +319,15 @@ impl OpenStillView {
                     }
                 }
                 WorkResult::DirectoryScanned { .. } => {}
-                WorkResult::Prefetched { request_id, path, rotation, result } if request_id == self.active_request => {
+                WorkResult::Prefetched { request_id, path, stamp, rotation, result } if request_id == self.active_request => {
                     let key = (path.clone(), rotation);
-                    if !self.image_cache.contains_key(&key) {
+                    if stamp.is_some() && stamp == file_stamp(&path) && !self.image_cache.contains_key(&key) {
                         if let Ok((image, size)) = result {
                             let texture_size = image.size;
                             let bytes = texture_size[0].saturating_mul(texture_size[1]).saturating_mul(4);
                             if bytes <= IMAGE_CACHE_LIMIT_BYTES {
                                 let texture = ctx.load_texture("prefetched-image", image, egui::TextureOptions::LINEAR);
-                                self.image_cache.insert(key.clone(), CachedImage { stamp: file_stamp(&path), texture, size, bytes });
+                                self.image_cache.insert(key.clone(), CachedImage { stamp, texture, size, bytes });
                                 self.image_lru.push_back(key);
                                 self.image_cache_bytes = self.image_cache_bytes.saturating_add(bytes);
                                 while self.image_cache_bytes > IMAGE_CACHE_LIMIT_BYTES {
@@ -342,8 +342,9 @@ impl OpenStillView {
                     }
                 }
                 WorkResult::Prefetched { .. } => {}
-                WorkResult::Thumbnail { path, result } => {
+                WorkResult::Thumbnail { path, stamp, result } => {
                     if let Some(item) = self.folder_images.iter_mut().find(|item| item.path == path) {
+                        if stamp.is_none() || stamp != file_stamp(&path) { item.requested = stamp.is_none() || file_stamp(&path).is_none(); continue; }
                         item.requested = true;
                         if let Ok(image) = result {
                             let texture = ctx.load_texture(
@@ -351,7 +352,7 @@ impl OpenStillView {
                                 image, egui::TextureOptions::LINEAR
                             );
                             self.thumbnail_cache.insert(path.clone(), texture);
-                            self.thumbnail_stamps.insert(path.clone(), file_stamp(&path));
+                            self.thumbnail_stamps.insert(path.clone(), stamp);
                             self.thumbnail_lru.retain(|cached| cached != &path);
                             self.thumbnail_lru.push_back(path.clone());
                             while self.thumbnail_lru.len() > THUMBNAIL_CACHE_LIMIT {
@@ -517,7 +518,7 @@ impl eframe::App for OpenStillView {
             if let Some(texture) = &self.texture {
                 let available = ui.available_size();
                 let source = texture.size_vec2();
-                let scale = (available.x/source.x).min(available.y/source.y).min(1.0);
+                let scale = (available.x.max(1.0)/source.x).min(available.y.max(1.0)/source.y).min(1.0);
                 let display_size = source * scale * self.zoom;
                 egui::ScrollArea::both().auto_shrink([false,false]).show(ui, |ui| {
                     ui.centered_and_justified(|ui| { ui.add(egui::Image::new(texture).fit_to_exact_size(display_size)); });
@@ -544,7 +545,7 @@ impl eframe::App for OpenStillView {
 
 fn start_worker(ctx: egui::Context, epoch: Arc<AtomicU64>) -> (SyncSender<Work>, Receiver<WorkResult>) {
     let (work_tx, work_rx) = mpsc::sync_channel::<Work>(24);
-    let (result_tx, result_rx) = mpsc::channel::<WorkResult>();
+    let (result_tx, result_rx) = mpsc::sync_channel::<WorkResult>(4);
     thread::Builder::new().name("openstillview-decoder".into()).spawn(move || {
         while let Ok(work) = work_rx.recv() {
             if let Work::Open { id, .. } = &work {
@@ -555,11 +556,16 @@ fn start_worker(ctx: egui::Context, epoch: Arc<AtomicU64>) -> (SyncSender<Work>,
                     let animated = path.extension().and_then(|e| e.to_str())
                         .is_some_and(|e| e.eq_ignore_ascii_case("gif"));
                     let started = Instant::now();
-                    let result = load_image_frames(&path, rotation);
+                    let stamp = file_stamp(&path);
+                    let result = load_image_frames(&path, rotation).and_then(|value| {
+                        anyhow::ensure!(stamp.is_some() && stamp == file_stamp(&path), "File changed during decoding; reopen it");
+                        Ok(value)
+                    });
                     let decode_ms = started.elapsed().as_millis();
                     if id != epoch.load(Ordering::Relaxed) { continue; }
+                    ctx.request_repaint();
                     if result_tx.send(WorkResult::Opened {
-                        id, path: path.clone(), animated, decode_ms, result
+                        id, path: path.clone(), stamp, animated, decode_ms, result
                     }).is_err() { break; }
                     ctx.request_repaint();
 
@@ -569,19 +575,21 @@ fn start_worker(ctx: egui::Context, epoch: Arc<AtomicU64>) -> (SyncSender<Work>,
                     ctx.request_repaint();
                 }
                 Work::Thumbnail { path } => {
+                    let stamp = file_stamp(&path);
                     let result = load_thumbnail(&path);
-                    if result_tx.send(WorkResult::Thumbnail { path, result }).is_err() { break; }
+                    if result_tx.send(WorkResult::Thumbnail { path, stamp, result }).is_err() { break; }
                     ctx.request_repaint();
                 }
                 Work::Prefetch { request_id, path, rotation } => {
                     if request_id != epoch.load(Ordering::Relaxed) { continue; }
                     if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("gif")) { continue; }
+                    let stamp = file_stamp(&path);
                     let result = load_image_frames(&path, rotation).and_then(|(frames, size, _delays)| {
                         let frame = frames.into_iter().next().ok_or_else(|| anyhow::anyhow!("Image contains no displayable frames"))?;
                         Ok((frame, size))
                     });
                     if request_id != epoch.load(Ordering::Relaxed) { continue; }
-                    if result_tx.send(WorkResult::Prefetched { request_id, path, rotation, result }).is_err() { break; }
+                    if result_tx.send(WorkResult::Prefetched { request_id, path, stamp, rotation, result }).is_err() { break; }
                     ctx.request_repaint();
                 }
                 Work::ScanFolder { id, path } => {
