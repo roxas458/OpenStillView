@@ -5,7 +5,7 @@ use std::{
     fmt::Write as FmtWrite,
     io::BufReader,
     path::{Path, PathBuf},
-    sync::{atomic::{AtomicU64, Ordering}, mpsc::{self, Receiver, SyncSender, TrySendError}, Arc},
+    sync::{atomic::{AtomicU64, Ordering}, mpsc::{self, Receiver, SyncSender}, Arc},
     thread,
     time::{Duration, Instant},
 };
@@ -97,6 +97,7 @@ struct GalleryItem {
 
 struct OpenStillView {
     current_path: Option<PathBuf>,
+    pending_path: Option<PathBuf>,
     folder_images: Vec<GalleryItem>,
     texture: Option<egui::TextureHandle>,
     image_size: Option<[usize; 2]>,
@@ -131,7 +132,7 @@ impl OpenStillView {
         let request_epoch = Arc::new(AtomicU64::new(0));
         let (worker_tx, worker_rx) = start_worker(cc.egui_ctx.clone(), request_epoch.clone());
         Self {
-            current_path: None, folder_images: Vec::new(), texture: None, image_size: None,
+            current_path: None, pending_path: None, folder_images: Vec::new(), texture: None, image_size: None,
             status: "Open an image or drop a file here".into(), zoom: 1.0, rotation: 0,
             show_sidebar: settings.show_sidebar, dark_mode: settings.dark_mode, fullscreen: false,
             settings, gif_frames: Vec::new(), gif_index: 0, last_gif_tick: Instant::now(), gif_delays: Vec::new(),
@@ -165,6 +166,7 @@ impl OpenStillView {
     }
 
     fn open_image(&mut self, path: PathBuf) {
+        if self.pending_path.as_ref().or(self.current_path.as_ref()) != Some(&path) { self.rotation = 0; }
         let cache_key = (path.clone(), self.rotation);
         if let Some(cached) = self.image_cache.get(&cache_key) {
             let id = self.next_request;
@@ -174,7 +176,9 @@ impl OpenStillView {
             self.texture = Some(cached.texture.clone());
             self.image_size = Some(cached.size);
             self.current_path = Some(path.clone());
+            self.pending_path = None;
             self.gif_frames.clear();
+            self.gif_delays.clear();
             self.gif_index = 0;
             self.zoom = 1.0;
             self.status = path.display().to_string();
@@ -188,16 +192,19 @@ impl OpenStillView {
         self.active_request = id;
         self.request_epoch.store(id, Ordering::Relaxed);
         self.status = format!("Loading {}…", path.file_name().unwrap_or_default().to_string_lossy());
-        self.settings.last_folder = path.parent().map(Path::to_path_buf);
-        self.save_settings();
-        if self.worker_tx.try_send(Work::Open { id, path, rotation: self.rotation }).is_err() {
+        let folder = path.parent().map(Path::to_path_buf);
+        if self.worker_tx.try_send(Work::Open { id, path: path.clone(), rotation: self.rotation }).is_err() {
+            self.pending_path = None;
             self.status = "Background queue is busy; please retry in a moment".into();
+        } else {
+            self.pending_path = Some(path);
+            if self.settings.last_folder != folder { self.settings.last_folder = folder; self.save_settings(); }
         }
     }
 
     fn move_image(&mut self, offset: isize) {
         if self.folder_images.is_empty() { return; }
-        let current = self.current_path.as_ref()
+        let current = self.pending_path.as_ref().or(self.current_path.as_ref())
             .and_then(|p| self.folder_images.iter().position(|item| &item.path == p)).unwrap_or(0);
         let next = (current as isize + offset).rem_euclid(self.folder_images.len() as isize) as usize;
         self.open_image(self.folder_images[next].path.clone());
@@ -205,7 +212,7 @@ impl OpenStillView {
 
     fn rotate(&mut self, clockwise: bool) {
         self.rotation = if clockwise { (self.rotation + 90) % 360 } else { (self.rotation + 270) % 360 };
-        if let Some(path) = self.current_path.clone() { self.open_image(path); }
+        if let Some(path) = self.pending_path.clone().or_else(|| self.current_path.clone()) { self.open_image(path); }
     }
 
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
@@ -224,7 +231,7 @@ impl OpenStillView {
     fn receive_worker_results(&mut self, ctx: &egui::Context) {
         while let Ok(message) = self.worker_rx.try_recv() {
             match message {
-                WorkResult::Opened { id, path, animated, decode_ms, result } if id == self.active_request => match result {
+                WorkResult::Opened { id, path, animated, decode_ms, result } if id == self.active_request => { self.pending_path = None; match result {
                     Ok((mut frames, size, delays)) if !frames.is_empty() => {
                         let first = if animated { frames[0].clone() } else { frames.remove(0) };
                         let texture = ctx.load_texture("main-image", first, egui::TextureOptions::LINEAR);
@@ -257,12 +264,12 @@ impl OpenStillView {
                         self.last_gif_tick = Instant::now();
                         self.current_path = Some(path.clone());
                         self.zoom = 1.0;
-                        self.folder_images.clear();
+                        if self.folder_images.first().is_some_and(|item| item.path.parent() != path.parent()) { self.folder_images.clear(); }
                         self.status = format!("{} · decoded in {} ms", path.display(), decode_ms);
                     }
                     Ok(_) => self.status = "Image contains no displayable frames".into(),
                     Err(error) => self.status = format!("Unable to decode image: {error:#}"),
-                },
+                } },
                 WorkResult::Opened { .. } => {}
                 WorkResult::FolderScanned { id, path, images } if id == self.active_request && self.current_path.as_ref() == Some(&path) => {
                     self.folder_images = images.into_iter().map(|path| GalleryItem { path, requested: false }).collect();
@@ -343,7 +350,7 @@ impl OpenStillView {
             if let Some(item) = self.folder_images.get_mut(index) {
                 if !self.thumbnail_cache.contains_key(&item.path) && !item.requested {
                     item.requested = true;
-                    if let Err(TrySendError::Full(_)) = self.worker_tx.try_send(Work::Thumbnail { path: item.path.clone() }) {
+                    if self.worker_tx.try_send(Work::Thumbnail { path: item.path.clone() }).is_err() {
                         item.requested = false;
                     } else { queued += 1; }
                 }
@@ -366,7 +373,8 @@ impl OpenStillView {
             }
             self.last_gif_tick = Instant::now();
         }
-        ctx.request_repaint_after(delay);
+        let next_delay = self.gif_delays.get(self.gif_index).copied().unwrap_or(Duration::from_millis(100)).max(Duration::from_millis(20));
+        ctx.request_repaint_after(next_delay.saturating_sub(self.last_gif_tick.elapsed()));
     }
 }
 
@@ -512,6 +520,7 @@ fn start_worker(ctx: egui::Context, epoch: Arc<AtomicU64>) -> (SyncSender<Work>,
                     }).is_err() { break; }
                     ctx.request_repaint();
 
+                    if id != epoch.load(Ordering::Relaxed) { continue; }
                     let images = find_images(path.parent().unwrap_or(Path::new(".")));
                     if result_tx.send(WorkResult::FolderScanned { id, path, images }).is_err() { break; }
                     ctx.request_repaint();
@@ -601,12 +610,12 @@ fn load_image_frames(path: &Path, rotation: u16) -> anyhow::Result<(Vec<egui::Co
         let frame = frame?;
         let (numerator, denominator) = frame.delay().numer_denom_ms();
         let delay_ms = numerator as u64 / denominator.max(1) as u64;
-        delays.push(Duration::from_millis(delay_ms.max(20)));
         let image = rotate_image(DynamicImage::ImageRgba8(frame.into_buffer()), rotation).to_rgba8();
         let size = [image.width() as usize, image.height() as usize];
         let pixels = size[0].saturating_mul(size[1]);
         if total_pixels.saturating_add(pixels) > MAX_GIF_TOTAL_PIXELS { break; }
         total_pixels += pixels;
+        delays.push(Duration::from_millis(delay_ms.max(20)));
         dimensions = size;
         output.push(egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()));
     }
