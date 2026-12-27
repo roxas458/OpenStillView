@@ -394,17 +394,18 @@ impl OpenStillView {
         if self.deferred_work.is_some() { return; }
         let mut queued = 0;
         for &index in visible {
-            if queued >= 3 { break; }
             if let Some(item) = self.folder_images.get_mut(index) {
                 if self.thumbnail_cache.contains_key(&item.path) {
                     self.thumbnail_lru.retain(|path| path != &item.path);
                     self.thumbnail_lru.push_back(item.path.clone());
                 }
-                if !self.thumbnail_cache.contains_key(&item.path) && !item.requested {
+                if queued < 3 && !self.thumbnail_cache.contains_key(&item.path) && !item.requested {
                     item.requested = true;
-                    if self.worker_tx.try_send(Work::Thumbnail { request_id: self.active_request, path: item.path.clone() }).is_err() {
-                        item.requested = false;
-                    } else { queued += 1; }
+                    match self.worker_tx.try_send(Work::Thumbnail { request_id: self.active_request, path: item.path.clone() }) {
+                        Ok(()) => queued += 1,
+                        Err(TrySendError::Full(_)) => item.requested = false,
+                        Err(TrySendError::Disconnected(_)) => { item.requested = true; }
+                    }
                 }
             }
         }
@@ -446,7 +447,7 @@ impl eframe::App for OpenStillView {
         if ctx.input(|i| i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)) { self.zoom = (self.zoom * 1.15).min(MAX_ZOOM); }
         if ctx.input(|i| i.key_pressed(egui::Key::Minus)) { self.zoom = (self.zoom / 1.15).max(MIN_ZOOM); }
         if ctx.input(|i| i.key_pressed(egui::Key::Num0)) { self.zoom = 1.0; }
-        if ctx.input(|i| i.key_pressed(egui::Key::F11)) { self.toggle_fullscreen(ctx); }
+        if ctx.input(|i| i.key_pressed(egui::Key::F11) || (self.fullscreen && i.key_pressed(egui::Key::Escape))) { self.toggle_fullscreen(ctx); }
         if ctx.input(|i| i.key_pressed(egui::Key::R)) { self.rotate(true); }
 
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
@@ -471,11 +472,11 @@ impl eframe::App for OpenStillView {
         });
 
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if let Some([w, h]) = self.image_size { ui.label(format!("{w} × {h}")); ui.separator(); }
                 ui.label(if ru { translate_status(&self.status) } else { self.status.clone() });
                 ui.separator();
-                ui.label(format!("Cache {:.1} MiB · RAM {:.0} MiB · CPU {:.1}%", self.image_cache_bytes as f32 / 1_048_576.0, self.runtime_metrics.memory_bytes as f64 / 1_048_576.0, self.runtime_metrics.cpu_percent));
+                ui.label(format!("{} {:.1} MiB · RAM {:.0} MiB · CPU {:.1}%", tr("Cache", "Кэш"), self.image_cache_bytes as f32 / 1_048_576.0, self.runtime_metrics.memory_bytes as f64 / 1_048_576.0, self.runtime_metrics.cpu_percent));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(if self.dark_mode { tr("Light", "Светлая") } else { tr("Dark", "Тёмная") }).clicked() {
                         self.dark_mode = !self.dark_mode;
@@ -505,16 +506,16 @@ impl eframe::App for OpenStillView {
                             let path = &self.folder_images[index].path;
                             let thumbnail = self.thumbnail_cache.get(path);
                             let selected = current.as_ref() == Some(path);
-                            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("Image");
+                            let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_else(|| "Image".into());
                             let response = ui.horizontal(|ui| {
                                 if let Some(texture) = thumbnail {
-                                    if ui.add(egui::ImageButton::new(egui::Image::new(texture).fit_to_exact_size(egui::vec2(56.0,56.0)))).clicked() {
+                                    if ui.add(egui::ImageButton::new(egui::Image::new(texture).fit_to_exact_size(texture.size_vec2() * (56.0 / texture.size_vec2().x.max(texture.size_vec2().y).max(1.0))))).clicked() {
                                         selected_path = Some(path.clone());
                                     }
                                 } else {
                                     ui.allocate_exact_size(egui::vec2(56.0,56.0), egui::Sense::hover());
                                 }
-                                if ui.selectable_label(selected,name).clicked() { selected_path = Some(path.clone()); }
+                                if ui.selectable_label(selected,name.as_ref()).clicked() { selected_path = Some(path.clone()); }
                             });
                             if ui.is_rect_visible(response.response.rect) { visible.push(index); }
                             ui.separator();
