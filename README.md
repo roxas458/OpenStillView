@@ -7,6 +7,8 @@
 
 ## Download
 
+Current version: **0.1.1**.
+
 [GitHub Releases](https://github.com/roxas458/OpenStillView/releases) · [Windows builds](https://github.com/roxas458/OpenStillView/actions)
 
 - **Setup x64:** installs the viewer and registers supported file types.

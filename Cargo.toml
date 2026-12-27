@@ -1,6 +1,6 @@
 [package]
 name = "openstillview"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "A lightweight, fast, and open-source image viewer for Windows."
 license = "MIT"

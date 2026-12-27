@@ -1,7 +1,7 @@
 [Setup]
 AppId=OpenStillView
 AppName=OpenStillView
-AppVersion=0.1.0
+AppVersion=0.1.1
 AppPublisher=OpenStillView
 DefaultDirName={autopf}\OpenStillView
 DefaultGroupName=OpenStillView
@@ -11,7 +11,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
 ChangesAssociations=yes
 OutputDir=..\dist
-OutputBaseFilename=OpenStillView-0.1.0-Setup-x64
+OutputBaseFilename=OpenStillView-0.1.1-Setup-x64
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
