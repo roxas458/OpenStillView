@@ -5,7 +5,7 @@ use std::{
     fmt::Write as FmtWrite,
     io::BufReader,
     path::{Path, PathBuf},
-    sync::{atomic::{AtomicU64, Ordering}, mpsc::{self, Receiver, SyncSender}, Arc},
+    sync::{atomic::{AtomicU64, Ordering}, mpsc::{self, Receiver, SyncSender, TrySendError}, Arc},
     thread,
     time::{Duration, Instant},
 };
@@ -98,6 +98,7 @@ struct GalleryItem {
 struct OpenStillView {
     current_path: Option<PathBuf>,
     pending_path: Option<PathBuf>,
+    deferred_work: Option<Work>,
     folder_images: Vec<GalleryItem>,
     texture: Option<egui::TextureHandle>,
     image_size: Option<[usize; 2]>,
@@ -132,7 +133,7 @@ impl OpenStillView {
         let request_epoch = Arc::new(AtomicU64::new(0));
         let (worker_tx, worker_rx) = start_worker(cc.egui_ctx.clone(), request_epoch.clone());
         Self {
-            current_path: None, pending_path: None, folder_images: Vec::new(), texture: None, image_size: None,
+            current_path: None, pending_path: None, deferred_work: None, folder_images: Vec::new(), texture: None, image_size: None,
             status: "Open an image or drop a file here".into(), zoom: 1.0, rotation: 0,
             show_sidebar: settings.show_sidebar, dark_mode: settings.dark_mode, fullscreen: false,
             settings, gif_frames: Vec::new(), gif_index: 0, last_gif_tick: Instant::now(), gif_delays: Vec::new(),
@@ -142,6 +143,20 @@ impl OpenStillView {
             request_epoch,
             runtime_metrics: RuntimeMetrics::new(),
         }
+    }
+
+    fn submit_foreground(&mut self, work: Work) {
+        self.deferred_work = None;
+        match self.worker_tx.try_send(work) {
+            Ok(()) => {},
+            Err(TrySendError::Full(work)) => self.deferred_work = Some(work),
+            Err(TrySendError::Disconnected(_)) => { self.pending_path = None; self.status = "Background worker unavailable".into(); }
+        }
+    }
+
+    fn retry_foreground(&mut self, ctx: &egui::Context) {
+        if let Some(work) = self.deferred_work.take() { self.submit_foreground(work); }
+        if self.deferred_work.is_some() { ctx.request_repaint_after(Duration::from_millis(16)); }
     }
 
     fn open_dialog(&mut self) {
@@ -159,14 +174,14 @@ impl OpenStillView {
             self.next_request = self.next_request.wrapping_add(1).max(1);
             self.active_request = id;
             self.request_epoch.store(id, Ordering::Relaxed);
-            if self.worker_tx.try_send(Work::ScanDirectory { id, folder }).is_err() {
-                self.status = "Background queue is busy; please retry in a moment".into();
-            }
+            self.pending_path = None;
+            self.submit_foreground(Work::ScanDirectory { id, folder });
         }
     }
 
     fn open_image(&mut self, path: PathBuf) {
         if self.pending_path.as_ref().or(self.current_path.as_ref()) != Some(&path) { self.rotation = 0; }
+        self.deferred_work = None;
         let cache_key = (path.clone(), self.rotation);
         if let Some(cached) = self.image_cache.get(&cache_key) {
             let id = self.next_request;
@@ -182,9 +197,10 @@ impl OpenStillView {
             self.gif_index = 0;
             self.zoom = 1.0;
             self.status = path.display().to_string();
-            let _ = self.worker_tx.try_send(Work::ScanFolder { id, path: path.clone() });
             self.image_lru.retain(|key| key != &cache_key);
             self.image_lru.push_back(cache_key);
+            if self.folder_images.first().is_some_and(|item| item.path.parent() != path.parent()) { self.folder_images.clear(); }
+            self.submit_foreground(Work::ScanFolder { id, path: path.clone() });
             return;
         }
         let id = self.next_request;
@@ -193,13 +209,9 @@ impl OpenStillView {
         self.request_epoch.store(id, Ordering::Relaxed);
         self.status = format!("Loading {}…", path.file_name().unwrap_or_default().to_string_lossy());
         let folder = path.parent().map(Path::to_path_buf);
-        if self.worker_tx.try_send(Work::Open { id, path: path.clone(), rotation: self.rotation }).is_err() {
-            self.pending_path = None;
-            self.status = "Background queue is busy; please retry in a moment".into();
-        } else {
-            self.pending_path = Some(path);
-            if self.settings.last_folder != folder { self.settings.last_folder = folder; self.save_settings(); }
-        }
+        self.pending_path = Some(path.clone());
+        self.submit_foreground(Work::Open { id, path, rotation: self.rotation });
+        if self.settings.last_folder != folder { self.settings.last_folder = folder; self.save_settings(); }
     }
 
     fn move_image(&mut self, offset: isize) {
@@ -344,6 +356,7 @@ impl OpenStillView {
     }
 
     fn request_visible_thumbnails(&mut self, visible: &[usize]) {
+        if self.deferred_work.is_some() { return; }
         let mut queued = 0;
         for &index in visible {
             if queued >= 3 { break; }
@@ -383,6 +396,7 @@ impl eframe::App for OpenStillView {
         let ru = self.settings.russian;
         let tr = |en: &'static str, ru_text: &'static str| if ru { ru_text } else { en };
         self.receive_worker_results(ctx);
+        self.retry_foreground(ctx);
         self.runtime_metrics.refresh();
         ctx.request_repaint_after(Duration::from_secs(2));
         self.tick_gif(ctx);
@@ -494,6 +508,7 @@ impl eframe::App for OpenStillView {
 
         let dropped = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()));
         if let Some(path) = dropped { self.open_image(path); }
+        if self.deferred_work.is_some() { ctx.request_repaint_after(Duration::from_millis(16)); }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) { self.save_settings(); }
@@ -533,18 +548,22 @@ fn start_worker(ctx: egui::Context, epoch: Arc<AtomicU64>) -> (SyncSender<Work>,
                 Work::Prefetch { request_id, path, rotation } => {
                     if request_id != epoch.load(Ordering::Relaxed) { continue; }
                     if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("gif")) { continue; }
-                    let result = load_image_frames(&path, rotation).map(|(mut frames, size, _delays)| {
-                        (frames.remove(0), size)
+                    let result = load_image_frames(&path, rotation).and_then(|(frames, size, _delays)| {
+                        let frame = frames.into_iter().next().ok_or_else(|| anyhow::anyhow!("Image contains no displayable frames"))?;
+                        Ok((frame, size))
                     });
+                    if request_id != epoch.load(Ordering::Relaxed) { continue; }
                     if result_tx.send(WorkResult::Prefetched { request_id, path, rotation, result }).is_err() { break; }
                     ctx.request_repaint();
                 }
                 Work::ScanFolder { id, path } => {
+                    if id != epoch.load(Ordering::Relaxed) { continue; }
                     let images = find_images(path.parent().unwrap_or(Path::new(".")));
                     if result_tx.send(WorkResult::FolderScanned { id, path, images }).is_err() { break; }
                     ctx.request_repaint();
                 }
                 Work::ScanDirectory { id, folder } => {
+                    if id != epoch.load(Ordering::Relaxed) { continue; }
                     let images = find_images(&folder);
                     if result_tx.send(WorkResult::DirectoryScanned { id, folder, images }).is_err() { break; }
                     ctx.request_repaint();
@@ -566,7 +585,7 @@ fn load_thumbnail(path: &Path) -> anyhow::Result<egui::ColorImage> {
     } else {
         bounded_reader(path)?.decode()?
     };
-    let thumb = image.thumbnail(THUMBNAIL_SIZE, THUMBNAIL_SIZE).to_rgba8();
+    let thumb = apply_orientation(image, exif_orientation(path)).thumbnail(THUMBNAIL_SIZE, THUMBNAIL_SIZE).to_rgba8();
     let size = [thumb.width() as usize, thumb.height() as usize];
     Ok(egui::ColorImage::from_rgba_unmultiplied(size, thumb.as_raw()))
 }
@@ -601,6 +620,9 @@ fn load_image_frames(path: &Path, rotation: u16) -> anyhow::Result<(Vec<egui::Co
 
     let mut decoder = image::codecs::gif::GifDecoder::new(BufReader::new(fs::File::open(path)?))?;
     decoder.set_limits(decoder_limits())?;
+    let (width, height) = decoder.dimensions();
+    ensure_pixel_limit(width, height)?;
+    anyhow::ensure!((width as u64) * (height as u64) <= MAX_GIF_TOTAL_PIXELS as u64, "GIF frame exceeds animation pixel budget");
     let mut output = Vec::new();
     let mut total_pixels = 0usize;
     let mut dimensions = [0usize;2];
@@ -683,6 +705,7 @@ fn decode_png_streaming(path: &Path, target_dimension: u32) -> anyhow::Result<Dy
                 output[target..target + 4].copy_from_slice(&[red, green, blue, alpha]);
             }
         }
+        reader.finish()?;
         let image = image::RgbaImage::from_raw(out_width, out_height, output)
             .ok_or_else(|| anyhow::anyhow!("Invalid Adam7 PNG output buffer"))?;
         return Ok(DynamicImage::ImageRgba8(image));
